@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import asyncio
+import gc
+import inspect
+import json
+import threading
+import weakref
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+import TIYA.agent.agent as agent_module
+import TIYA.agent.agent_object_tool as object_module
+import TIYA.agent.agent_runtime as runtime_module
+from TIYA.agent.agent import BaseAgent
+from TIYA.agent.agent_object_tool import AgentObjectToolManager, ObjectToolError
+from TIYA.agent.agent_skill import SKILL, ObjectToolsMethods, SkillManager
+from TIYA.agent.agent_structure import AgentTask, AgentTaskQueue, CallbackMode, TaskStatus
+from TIYA.LLM_connect import Prompts, ToolCall, build_tool_payloads
+
+
+class Page:
+    def __init__(self):
+        self.calls = 0
+
+    async def title(self) -> str:
+        self.calls += 1
+        return "example"
+
+    async def fail(self) -> str:
+        self.calls += 1
+        raise ValueError("page failed")
+
+    def sync_title(self) -> str:
+        self.calls += 1
+        return "sync example"
+
+
+@pytest.fixture
+def object_agent(monkeypatch):
+    monkeypatch.setattr(runtime_module, "_log", Mock())
+    monkeypatch.setattr(object_module, "SETTING_CFG", SimpleNamespace(
+        Agent=SimpleNamespace(DefaultHookObjectTTL=3600),
+    ))
+    monkeypatch.setattr(agent_module, "SETTING_CFG", SimpleNamespace(
+        Agent=SimpleNamespace(AgentTaskRetryLimit=3),
+    ))
+    monkeypatch.setattr(runtime_module, "SETTING_CFG", SimpleNamespace(
+        Agent=SimpleNamespace(AgentWorkerTimeout=1),
+    ))
+    manager = AgentObjectToolManager()
+    directory = ObjectToolsMethods(Page, {
+        "title": Page.title, "fail": Page.fail, "sync_title": Page.sync_title,
+    })
+    manager.set_method_catalog("demo", {Page: directory})
+    page = Page()
+    object_id = manager.create_proxy(page, "demo", "create")
+    agent = object.__new__(BaseAgent)
+    agent._skills = SimpleNamespace(OBJECT_TOOL=manager)
+    agent._functions = {"object_method_executor": agent.object_method_executor}
+    agent._functions_name_mapping = {}
+    agent._functions_source_mapping = {}
+    agent.functions_default_setting = {
+        "object_method_executor": {"wait": True, "callback": "EXCEPTION"},
+    }
+    agent._last_call_ids = {}
+    agent._history = Mock()
+    agent._logger = Mock()
+    agent._task_queue = AgentTaskQueue(max_accomplished_task=100)
+    agent._schedule_tasks = SimpleNamespace(tasks={})
+    agent.task_runner = SimpleNamespace(adjust_worker=AsyncMock())
+    agent.save_agent_async = AsyncMock()
+    return agent, manager, directory, page, object_id
+
+
+async def submit_from_parent(agent, object_id, method_name="title", arguments=None):
+    parent = AgentTask(function={"object_method_executor": agent.object_method_executor}, call_id="call-1")
+    agent._task_queue.tasks[parent.id] = parent
+    agent._last_call_ids[parent.call_id] = parent.id
+    token = agent._task_queue.task_context.set(parent.id)
+    try:
+        return await agent.object_method_executor(object_id, method_name, arguments or {})
+
+    finally:
+        agent._task_queue.task_context.reset(token)
+
+
+def worker_host(agent, callback):
+    host = SimpleNamespace(
+        manager=agent._task_queue, callback=callback,
+        pause_event=asyncio.Event(), task_mapping={}, workers=[],
+    )
+    host.pause_event.set()
+    return host
+
+
+def test_only_object_executor_is_added_to_direct_tools(object_agent):
+    agent, _, _, _, _ = object_agent
+    agent.tools = {}
+    agent._functions.clear()
+    agent._load_internal_tools()
+    assert agent.tools["object_method_executor"] == agent.object_method_executor
+    assert agent._functions["object_method_executor"] == agent.object_method_executor
+    assert not {"get_attr", "set_attr", "get_object_info", "get_object_method_schema"} & agent.tools.keys()
+    schema = build_tool_payloads(agent.object_method_executor)["openai"]["function"]
+    assert set(schema["parameters"]["properties"]) == {"object_id", "method_name", "arguments"}
+    assert schema["returns"] == {"anyOf": [{"type": "object"}, {"type": "string"}]}
+
+
+@pytest.mark.parametrize("mode", ["NEVER", "CALL", "EXCEPTION", "ALWAYS"])
+@pytest.mark.parametrize("wait", [False, True])
+def test_executor_creates_configured_child_task(object_agent, mode, wait):
+    async def scenario():
+        agent, _, directory, _, object_id = object_agent
+        directory.settings["title"] = {"wait": wait, "callback": mode}
+        submission = asyncio.create_task(submit_from_parent(agent, object_id))
+        await asyncio.sleep(0)
+        child_id = agent._last_call_ids["call-1"]
+        child = agent._task_queue.tasks[child_id]
+        assert child.is_wait is wait
+        assert child.callback is CallbackMode(mode)
+        assert child.retry_limit == 1
+        assert child.call_id == "call-1"
+        assert not submission.done() if wait else submission.done()
+        if wait:
+            child.results["result"] = {"completed": True}
+            child.set_done()
+            assert await submission == {"completed": True}
+
+        else:
+            assert child.id in await submission
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("object_id", [None, "missing-object"])
+def test_object_call_defaults_are_local_to_child_task(object_agent, object_id):
+    async def scenario():
+        agent, _, _, _, managed_id = object_agent
+        await submit_from_parent(agent, object_id or managed_id)
+        child = agent._task_queue.tasks[agent._last_call_ids["call-1"]]
+        assert not child.is_wait
+        assert child.callback is CallbackMode.CALL
+        assert child.retry_limit == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("wait", [False, True])
+@pytest.mark.parametrize("method", ["title", "fail", "sync_title"])
+def test_existing_handle_response_runs_parent_and_child_without_special_dispatch(object_agent, wait, method):
+    async def scenario():
+        agent, _, directory, page, object_id = object_agent
+        directory.settings[method] = {"wait": wait, "callback": "CALL"}
+        agent.add_task = AsyncMock(wraps=agent.add_task)
+        host = worker_host(agent, AsyncMock())
+        workers = [runtime_module.Worker(host), runtime_module.Worker(host)]
+        host.workers.extend(workers)
+        try:
+            await asyncio.wait_for(agent.handle_response(Prompts(ToolCall(
+                "object_method_executor", "call-1", {
+                    "object_id": object_id, "method_name": method, "arguments": {},
+                },
+            ))), timeout=1)
+            child = agent._get_task_lookup()[agent._last_call_ids["call-1"]]
+            await asyncio.wait_for(child.event.wait(), timeout=1)
+            tasks = list(agent._get_task_lookup().values())
+            parent = next(task for task in tasks if task.id != child.id)
+            assert len(tasks) == 2
+            assert parent.is_wait is True
+            assert parent.status is TaskStatus.DONE
+            expected = {"title": "example", "fail": None, "sync_title": "sync example"}
+            assert child.results["result"]["result"] == expected[method]
+            assert child.status is (TaskStatus.EXCEPTION if method == "fail" else TaskStatus.DONE)
+            audit_name = f"object:demo.Page.{method}"
+            assert child.to_dict()["function"] == audit_name
+            assert child.to_llm()["tool_name"] == audit_name
+            assert audit_name not in agent._functions
+            assert inspect.iscoroutinefunction(child.function[audit_name]) == (method != "sync_title")
+            assert child.attempt == 1
+            assert page.calls == 1
+            agent.add_task.assert_awaited_once()
+            assert agent.add_task.await_args.kwargs["wait"] is True
+
+        finally:
+            for worker in workers:
+                await worker.kill(join=False)
+                await worker.running_loop
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["NEVER", "CALL", "EXCEPTION", "ALWAYS"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_runtime_handles_child_result_and_callback(object_agent, mode, fail):
+    async def scenario():
+        agent, manager, directory, page, object_id = object_agent
+        method = "fail" if fail else "title"
+        directory.settings[method] = {"wait": True, "callback": mode}
+        callback = AsyncMock()
+        host = worker_host(agent, callback)
+        worker = runtime_module.Worker(host)
+        host.workers.append(worker)
+        try:
+            result = await asyncio.wait_for(submit_from_parent(agent, object_id, method), timeout=1)
+            child = agent._get_task_lookup()[agent._last_call_ids["call-1"]]
+            await asyncio.sleep(0)
+            assert page.calls == 1
+            assert child.attempt == 1
+            assert child.status is (TaskStatus.EXCEPTION if fail else TaskStatus.DONE)
+            assert result is child.results["result"]
+            assert result["object_id"] == object_id
+            assert bool(result["exceptions"]) is fail
+            assert result["result"] == (None if fail else "example")
+            expected = {"call_from": child.id}
+            if mode == "CALL":
+                expected.update(run=True, call_only=True)
+
+            else:
+                expected["run"] = mode == "ALWAYS" or (mode == "EXCEPTION" and fail)
+
+            callback.assert_awaited_once_with(**expected)
+            tool_response = list(agent.get_tool_call_result())[0].response
+            if fail:
+                assert "page failed" in str(tool_response)
+
+            else:
+                assert tool_response == result
+            assert manager._hook_objects[object_id]._hook_object is page
+
+        finally:
+            await worker.kill(join=False)
+            await worker.running_loop
+
+    asyncio.run(scenario())
+
+
+def test_queued_object_call_rejects_a_reclaimed_instance(object_agent):
+    async def scenario():
+        agent, manager, _, page, object_id = object_agent
+        await submit_from_parent(agent, object_id)
+        child = agent._task_queue.tasks[agent._last_call_ids["call-1"]]
+        manager.kill_object(object_id)
+        with pytest.raises(ObjectToolError):
+            await next(iter(child.function.values()))(**child.input_params)
+
+        assert page.calls == 0
+
+    asyncio.run(scenario())
+
+
+def test_finished_child_does_not_keep_instance_alive(object_agent):
+    async def scenario():
+        agent, manager, _, _, _ = object_agent
+        page = Page()
+        reference = weakref.ref(page)
+        object_id = manager.create_proxy(page, "demo", "create")
+        await submit_from_parent(agent, object_id)
+        child = agent._task_queue.tasks[agent._last_call_ids["call-1"]]
+        del page
+        await next(iter(child.function.values()))(**child.input_params)
+        manager.kill_object(object_id)
+        gc.collect()
+        assert reference() is None
+
+    asyncio.run(scenario())
+
+
+def test_sync_result_after_timeout_does_not_create_proxy(object_agent, monkeypatch):
+    async def scenario():
+        agent, manager, directory, _, object_id = object_agent
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def make_page(self) -> Page:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(2)
+            return Page()
+
+        monkeypatch.setattr(Page, "make_page", make_page, raising=False)
+        directory.methods["make_page"] = make_page
+        directory.sub_object_methods["make_page"] = [Page]
+        await submit_from_parent(agent, object_id, "make_page")
+        child = agent._task_queue.tasks[agent._last_call_ids["call-1"]]
+        child.set_running()
+        wrapper = next(iter(child.function.values()))
+        execution = asyncio.create_task(asyncio.to_thread(wrapper))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            child.set_timeout(True)
+        finally:
+            release.set()
+
+        await asyncio.wait_for(execution, timeout=1)
+        assert list(manager._hook_objects) == [object_id]
+        assert child.results == {}
+
+    asyncio.run(scenario())
+
+
+def test_skill_loads_aliased_object_method_settings(tmp_path):
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    (tools_dir / "session.py").write_text(
+        "class Session:\n"
+        "    def title(self) -> str:\n"
+        "        return 'example'\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "__init__.py").write_text(
+        "from .session import Session\n"
+        "def create() -> Session:\n"
+        "    return Session()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tools.json").write_text(json.dumps({
+        "objects": {"Browser": "session:Session"},
+        "tools_setting": {"Browser.title": {"wait": True, "callback": "EXCEPTION"}},
+    }), encoding="utf-8")
+    skill = SKILL(name="dispatch_demo", description="demo", root=tmp_path)
+    skills = SkillManager(tmp_path, "default", lambda **kwargs: None, lambda _: None, lambda _: None)
+    skills._load_skill_addition_tools(skill)
+    assert next(iter(skill.classes.values())).settings["title"] == {"wait": True, "callback": "EXCEPTION"}

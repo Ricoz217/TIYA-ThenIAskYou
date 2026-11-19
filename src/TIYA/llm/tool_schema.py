@@ -3,7 +3,7 @@ import inspect
 import types
 from enum import Enum
 from collections.abc import Callable
-from typing import Any, Annotated, Literal, NotRequired, TypedDict, Union, get_args, get_origin, get_type_hints
+from typing import Any, Annotated, Literal, NotRequired, TypedDict, Union, get_args, get_origin, get_type_hints, is_typeddict
 
 from .config_model import Params
 
@@ -41,8 +41,8 @@ class ToolPayloads(TypedDict):
 def build_tool_payloads(func: Callable) -> ToolPayloads:
     """Build OpenAI/Anthropic tool payloads from a Python callable.
 
-    Works for regular functions and ``async def`` coroutine functions. For tool
-    schema generation, only input parameters are used.
+    Works for regular functions and ``async def`` coroutine functions. Input and
+    supported return annotations generate schemas; TypedDict is treated as dict.
     """
     if not callable(func):
         raise TypeError("func must be callable")
@@ -52,6 +52,9 @@ def build_tool_payloads(func: Callable) -> ToolPayloads:
 
         if _annotation is Any:
             return {}
+
+        if is_typeddict(_annotation):
+            return {"type": "object"}
 
         if _annotation is type(None):
             return {"type": "null"}

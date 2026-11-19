@@ -14,7 +14,7 @@ import inspect
 import asyncio
 import contextvars
 import weakref
-from typing import Callable, Awaitable, Any, TYPE_CHECKING, Literal, TypedDict
+from typing import Callable, Awaitable, Any, TYPE_CHECKING, Literal, TypedDict, get_type_hints
 from pathlib import Path
 from hashlib import blake2b
 from functools import partial
@@ -32,6 +32,10 @@ from TIYA.agent.agent_structure import (AgentTask, AgentScheTask, AgentTaskQueue
 from TIYA.agent.agent_structure import HistoryType as HT
 from TIYA.agent.agent_runtime import AgentWorkerManager
 from TIYA.agent.agent_skill import SkillManager
+from TIYA.agent.agent_object_tool import (
+    _ObjectExecuteResult, ObjectReturnContract, ObjectToolError, ObjectToolAttributeError,
+    ObjectToolProxyNotFoundError, ObjectToolRegistrationError, ObjectToolReturnTypeError,
+)
 from TIYA.agent.web_search import WebSearch
 from .agent_scheduler import AsyncSchedulerManager, _AGENTS
 from TIYA.time_id import next_time_id
@@ -134,6 +138,7 @@ class BaseAgent:
             "list_external_tools": {"wait": True, "callback": "CALL"},
             "notepad": {"wait": False, "callback": "ALWAYS"},
             "run_external_tool": {"wait": True, "callback": "EXCEPTION"},
+            "object_method_executor": {"wait": True, "callback": "EXCEPTION"},
             "load_external_tool": {"wait": True, "callback": "CALL"},
         }
 
@@ -438,6 +443,7 @@ class BaseAgent:
             self.notepad,
             display_name="记事本"
         ),
+        self.register_function(self.object_method_executor, display_name="执行对象方法")
         self.register_function(
             self._empty_tool,
             nickname=_TOOL_NOT_FOUND
@@ -456,6 +462,7 @@ class BaseAgent:
         self.tools[self.load_external_tool.__name__] = self.load_external_tool
         self.tools[self.run_external_tool.__name__] = self.run_external_tool
         self.tools[self.notepad.__name__] = self.notepad
+        self.tools[self.object_method_executor.__name__] = self.object_method_executor
 
     def _tools_input(self):
         tools = [ToolInput(tool) for tool in self.tools.values()]
@@ -2875,6 +2882,190 @@ class BaseAgent:
         instruction = build_tool_payloads(function)["openai"]["function"]
         helper = {"source_name": source_name, "tool_name": tool_name, **instruction}
         return helper
+
+    async def object_method_executor(
+            self,
+            object_id: str,
+            method_name: str,
+            arguments: dict
+    ) -> _ObjectExecuteResult | str:
+        """
+        执行已托管对象的公开方法，返回的合法对象会转换为 object_id 字符串.
+        :param object_id: 已托管对象的 ID.
+        :param method_name: 对象方法名，可先查询对应方法的 schema.
+        :param arguments: 按方法 schema 传入的参数字典，不需要 self 或 cls.
+        :return: 工具配置 wait=True 时返回完整结果字典，否则返回子任务创建提示；结果由任务系统反馈.
+        """
+        manager = self._skills.OBJECT_TOOL
+        lookup_tasks = self._get_task_lookup(True)
+        self_id = self.get_self_id()
+        if not self_id or self_id not in lookup_tasks:
+            raise ValueError("父任务id不存在")
+
+        parent_task = lookup_tasks[self_id]
+        parent_task.retry_limit = 1
+        response = _ObjectExecuteResult(
+            object_id=object_id,
+            object_class_name="",
+            source_skill_name="",
+            source_tool_name="",
+            exceptions=[],
+            result=None,
+            message="对象方法执行失败",
+        )
+        setting = {"wait": False, "callback": "CALL"}
+        params = {}
+        task_name = f"object:{object_id}.{method_name}"
+
+        def finish(result: Any = None, *, error: str = "") -> _ObjectExecuteResult:
+            # 同步方法可能在线程池中超时，迟到的结果不应再托管或续期。
+            if inspect.iscoroutine(result):
+                result.close()
+
+            if sub_task.event.is_set():
+                return response
+
+            if not error:
+                try:
+                    if inspect.isawaitable(result):
+                        raise ObjectToolReturnTypeError("对象方法返回了未等待的 awaitable")
+
+                    response["result"] = manager._convert_result(
+                        result, response["source_skill_name"], method_name, contract,
+                    )
+                    current_proxy = manager._hook_objects.get(object_id)
+                    if current_proxy is not None:
+                        current_proxy.renew()
+
+                    response["message"] = "对象方法执行成功"
+                    if type(result) in contract.allowed_runtime_classes:
+                        response["message"] += f"，已将结果对象转换为 object_id {response['result']}"
+
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+
+            if error and not sub_task.event.is_set():
+                response["exceptions"] = [error]
+                sub_task.results["result"] = response
+                result = None
+                raise ObjectToolError(error)
+
+            return response
+
+        def bind_method() -> Callable:
+            # 任务只保留对象 ID 和类上的描述器，执行时才绑定实例。
+            if sub_task.event.is_set():
+                raise ObjectToolError("对象方法任务已结束")
+
+            current_proxy = manager._get_object_proxy(object_id)
+            instance = current_proxy._hook_object
+            if current_proxy.expired() or instance is None or type(instance) is not obj_class:
+                raise ObjectToolProxyNotFoundError(object_id)
+
+            return raw.__get__(instance, obj_class)
+
+        try:
+            proxy = manager._get_object_proxy(object_id)
+            response["source_skill_name"] = proxy.source_skill_name
+            response["source_tool_name"] = proxy.source_method_name
+            obj = proxy.object
+            if obj is None:
+                raise ObjectToolProxyNotFoundError(object_id)
+
+            obj_class = type(obj)
+            response["object_class_name"] = obj_class.__name__
+            task_name = f"object:{proxy.source_skill_name}.{obj_class.__qualname__}.{method_name}"
+            classes = manager._method_catalogs.get(proxy.source_skill_name, {})
+            directory = classes.get(obj_class)
+            if method_name.startswith('_') or directory is None or method_name not in directory.methods:
+                raise ObjectToolAttributeError(f"对象 [{object_id}] 没有可用方法 [{method_name}]")
+
+            setting = {**setting, **directory.settings.get(method_name, {})}
+            raw = inspect.getattr_static(directory.hook_class, method_name, None)
+            func = raw.__func__ if isinstance(raw, (classmethod, staticmethod)) else raw
+            if func is not directory.methods[method_name]:
+                raise ObjectToolAttributeError(f"对象 [{object_id}] 方法 [{method_name}] 已变更")
+
+            method = raw.__get__(obj, obj_class)
+            if inspect.isgeneratorfunction(method) or inspect.isasyncgenfunction(method):
+                raise ObjectToolRegistrationError("对象工具不支持生成器或异步生成器函数")
+
+            check = validate_tool_arguments(method, arguments)
+            if not check.ok:
+                raise ToolArgumentsError("; ".join(f"{issue.path}: {issue.message}" for issue in check.issues))
+
+            params = check.normalized_args
+            return_classes = set(directory.sub_object_methods.get(method_name, ()))
+            if return_classes:
+                contract = manager._build_return_contract(method, return_classes, set(classes))
+
+            else:
+                annotation = get_type_hints(method, include_extras=True).get("return", inspect.Signature.empty)
+                contract = ObjectReturnContract(annotation, annotation, frozenset(), frozenset())
+
+        except Exception as exc:
+            params = {}
+            wrapped = partial(finish, error=f"{type(exc).__name__}: {exc}")
+
+        else:
+            if inspect.iscoroutinefunction(method):
+                async def wrapped(**kwargs) -> _ObjectExecuteResult:
+                    try:
+                        result = await bind_method()(**kwargs)
+                        if inspect.isawaitable(result):
+                            result = await result
+
+                    except Exception as exc:
+                        error = f"{type(exc).__name__}: {exc}"
+
+                    else:
+                        return finish(result)
+
+                    return finish(error=error)
+
+            else:
+                def wrapped(**kwargs) -> _ObjectExecuteResult:
+                    try:
+                        result = bind_method()(**kwargs)
+
+                    except Exception as exc:
+                        error = f"{type(exc).__name__}: {exc}"
+
+                    else:
+                        return finish(result)
+
+                    return finish(error=error)
+
+        sub_task = AgentTask(
+            function={task_name: wrapped},
+            name=task_name,
+            input_params=params,
+            call_id=parent_task.call_id,
+            data={"object_id": object_id, "method_name": method_name, "arguments": arguments},
+            retry_limit=1,
+            callback=CallbackMode(setting["callback"]),
+            is_wait=setting["wait"],
+        )
+        await self.task_runner.adjust_worker()
+        await self._task_queue.add(sub_task)
+        self._history.task_create(sub_task.to_dict(), sub_task.id)
+
+        # 与 run_external_tool 一样，将原 tool call 的结果关联到实际执行的子任务。
+        call_id = parent_task.call_id
+        if call_id not in self._last_call_ids:
+            await asyncio.sleep(1)
+
+        if call_id in self._last_call_ids:
+            self._last_call_ids[call_id] = sub_task.id
+
+        if sub_task.is_wait:
+            await sub_task.event.wait()
+            if "result" not in sub_task.results:
+                response["exceptions"] = [f"对象方法任务{translate_task_status(sub_task.status)}"]
+
+            return sub_task.results.get("result", response)
+
+        return f"已创建对象方法任务[{sub_task.id}]"
 
     async def run_external_tool(
             self,

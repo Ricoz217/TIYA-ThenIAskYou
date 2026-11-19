@@ -8,6 +8,7 @@ from typing import get_type_hints
 import pytest
 
 import TIYA.agent.agent_object_tool as object_tool_module
+from TIYA.agent.agent_skill import SKILL, SkillManager
 from TIYA.agent.agent_object_tool import (
     AgentObjectToolManager,
     ObjectProxy,
@@ -59,6 +60,80 @@ def attribute_object(monkeypatch):
     manager = AgentObjectToolManager()
     manager._hook_objects[proxy.object_id] = proxy
     return manager, proxy, obj, clock
+
+
+def test_object_method_schema_uses_skill_catalog(tmp_path, monkeypatch):
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    (tools_dir / "__init__.py").write_text(
+        "class Page:\n"
+        "    pass\n"
+        "class Session:\n"
+        "    def current_page(self, refresh: bool = False) -> Page | None:\n"
+        "        raise AssertionError('method was called')\n"
+        "    @classmethod\n"
+        "    def named(cls, name: str) -> str:\n"
+        "        raise AssertionError('method was called')\n"
+        "    @staticmethod\n"
+        "    def count(value: int) -> int:\n"
+        "        raise AssertionError('method was called')\n"
+        "    def blocked(self) -> str:\n"
+        "        return ''\n"
+        "    def pages(self) -> list[Page]:\n"
+        "        return []\n"
+        "def create() -> Session:\n"
+        "    return Session()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tools.json").write_text(
+        '{"blacklist": ["Session.blocked"]}', encoding="utf-8",
+    )
+    skill = SKILL(name="demo_schema", description="demo", root=tmp_path)
+    skills = SkillManager(tmp_path, "default", lambda **kwargs: None, lambda _: None, lambda _: None)
+    skills._load_skill_addition_tools(skill)
+    tools, classes = skills._getmember_from_python_package(skill.name, tools_dir)
+    manager = skills.OBJECT_TOOL
+    session_class = classes["Session"]
+    clock = [100.0]
+    monkeypatch.setattr(object_tool_module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(
+        object_tool_module, "SETTING_CFG",
+        SimpleNamespace(Agent=SimpleNamespace(DefaultHookObjectTTL=60)),
+    )
+    create = manager.register(skill.name, "create", tools["create"], {session_class}, {session_class})
+    object_id = create()
+
+    clock[0] = 110.0
+    result = manager.get_object_method_schema(object_id, "current_page")
+    assert result["object_id"] == object_id
+    assert result["object_class_name"] == "Session"
+    assert result["source_skill_name"] == skill.name
+    assert result["source_tool_name"] == "create"
+    assert "object_id" in result["message"]
+    schema = result["schema"]
+    assert set(schema) == {"name", "description", "parameters", "returns"}
+    assert schema["name"] == "current_page"
+    assert schema["parameters"]["properties"] == {"refresh": {"type": "boolean", "default": False}}
+    assert schema["returns"] == {"type": ["string", "null"]}
+    assert manager._hook_objects[object_id].renewal_time == 110.0
+
+    for method_name, parameter, return_type in (
+        ("named", "name", "string"),
+        ("count", "value", "integer"),
+    ):
+        schema = manager.get_object_method_schema(object_id, method_name)["schema"]
+        assert schema["parameters"]["required"] == [parameter]
+        assert schema["returns"] == {"type": return_type}
+
+    clock[0] = 120.0
+    for method_name in ("blocked", "pages", "__init__", "missing"):
+        with pytest.raises(ObjectToolAttributeError):
+            manager.get_object_method_schema(object_id, method_name)
+
+    assert manager._hook_objects[object_id].renewal_time == 110.0
+    clock[0] = 170.0
+    with pytest.raises(ObjectToolProxyNotFoundError):
+        manager.get_object_method_schema(object_id, "current_page")
 
 
 def test_get_attr_reads_property_once_and_renews_only_on_success(attribute_object):
@@ -173,9 +248,9 @@ def test_object_proxy_uses_sliding_expiration_time() -> None:
     )
 
     assert not proxy.expired(159.9)
-    assert proxy.expired_at(159.9) != "已过期"
+    assert proxy.expire_at(159.9) != "已过期"
     assert proxy.expired(160.0)
-    assert proxy.expired_at(160.0) == "已过期"
+    assert proxy.expire_at(160.0) == "已过期"
 
 
 def test_register_wraps_allowed_concrete_subclass_and_reuses_object_id(

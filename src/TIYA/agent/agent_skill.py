@@ -58,6 +58,7 @@ class ObjectToolsMethods:
     hook_class: type
     methods: dict[str, Callable] = field(default_factory=dict)
     sub_object_methods: dict[str, list[type]] = field(default_factory=dict)  # 对象方法指向下一个对象 {method: class}
+    settings: dict[str, ToolsSetting] = field(default_factory=dict)
 
     @property
     def name(self) -> str:
@@ -77,6 +78,7 @@ class SkillToolsFilteredResult:
     allowed_tools: dict[str, Callable] = field(default_factory=dict)
     ordinary_tools: dict[str, Callable] = field(default_factory=dict)
     object_tools: dict[str, Callable] = field(default_factory=dict)  # 面向对象方法
+    object_return_classes: dict[str, set[type]] = field(default_factory=dict)
     object_methods: dict[type, ObjectToolsMethods] = field(default_factory=dict)  # 该对象支持的方法
     forbidden_tools: dict[str, FORBID_REASON] = field(default_factory=dict)  # {函数名: 理由}
 
@@ -921,8 +923,8 @@ class SkillManager:
             blacklist=_read_rules("blacklist"),
         )
 
-    def _load_skill_addition_tools(self, skill: SKILL):
-        """加载 TIYA 格式的 SKILL 附带 tools"""
+    def _load_skill_addition_tools(self, skill: SKILL) -> None:
+        """加载 Skill 附带的 tools 包，并将允许的顶层工具注册为外部工具。"""
         config_file = skill.root / "tools.json"
         tools_dir = skill.root / "tools"
         config = self._read_skill_tools_config(config_file)
@@ -938,6 +940,9 @@ class SkillManager:
 
         except BaseException as E:
             _log.error(f"SKILL [{skill.name}] 附属工具加载失败", exc=E)
+            return
+
+        if not detected_tools:
             return
 
         # 配置中显式写出的对象类加载失败属于配置错误，直接交给上层处理。
@@ -958,7 +963,7 @@ class SkillManager:
             _log.warning(f"SKILL [{skill.name}] 无允许加载的附属工具")
             return
 
-        # 判断对象工具并建立对象方法目录；包装注册仍由后续链路处理。
+        # 判断对象工具并建立对象方法目录。
         class_names = {
             hook_class: alias
             for alias, hook_class in detected_classes.items()
@@ -975,14 +980,43 @@ class SkillManager:
             class_names=class_names,
             configured_classes=set(configured_classes.values()),
         )
+        skill.classes = filtered_result.object_methods
+        for hook_class, directory in skill.classes.items():
+            class_name = class_names.get(hook_class, hook_class.__name__)
+            directory.settings = {
+                method_name: config.tools_setting.get(
+                    f"{class_name}.{method_name}", {},
+                )
+                for method_name in directory.methods
+            }
+
+        tools = filtered_result.ordinary_tools.copy()
+        skill_classes = set(skill.classes)
+        for tool_name, tool in filtered_result.object_tools.items():
+            tools[tool_name] = self.OBJECT_TOOL.register(
+                skill.name,
+                tool_name,
+                tool,
+                filtered_result.object_return_classes[tool_name],
+                skill_classes,
+            )
+
+        self.OBJECT_TOOL.set_method_catalog(skill.name, skill.classes)
+        skill.object_tools.update(filtered_result.object_tools)
+        for tool_name, tool in tools.items():
+            self._register_helper(
+                function=tool,
+                source=tools_dir,
+                source_name=skill.name,
+                nickname=tool_name,
+                display_name=tool_name,
+            )
+            skill.tools[tool_name] = tool
 
 
     @staticmethod
     def _getmember_from_python_package(skill_name: str, source: Path) -> tuple[dict[str, Callable], dict[str, type]]:
-        """
-        拆分成小函数
-        :return:
-        """
+        """收集公开类和顶层工具；包声明了 __all__ 时按其筛选工具。"""
 
         module_name = SkillManager._skill_tools_module_name(skill_name, source)
         module = sys.modules.get(module_name)
@@ -1012,23 +1046,41 @@ class SkillManager:
 
         detected_tools: dict[str, Callable] = {}
         detected_classes: dict[str, type] = {}
-        for name, obj in inspect.getmembers(module):
-            if not name.startswith('_'):
-                # 先判断类，因为类也可以 Callable
+        members = dict(inspect.getmembers(module))
+        namespace = vars(module)
+        exports: set[str] | None = None
+        try:
+            if "__all__" in namespace:
+                names = namespace["__all__"]
+                if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) for name in names):
+                    raise TypeError(f"SKILL [{skill_name}] tools.__all__ 必须是字符串列表或元组")
+
+                exports = set(names)
+                missing = exports.difference(members)
+                if missing:
+                    raise ImportError(f"SKILL [{skill_name}] tools.__all__ 包含未定义的名称: {sorted(missing)}")
+
+            for name, obj in members.items():
+                if name.startswith('_'):
+                    continue
+
                 if inspect.isclass(obj):
                     detected_classes[name] = obj
 
-                elif inspect.isfunction(obj):
+                elif inspect.isfunction(obj) and (exports is None or name in exports):
                     detected_tools[name] = obj
 
-        if not detected_tools:
+            if exports is None and not detected_tools:
+                _log.warning(f"SKILL [{skill_name}] 未找到附属工具，加载失败")
+                raise ImportError
+
+        except (ImportError, TypeError):
             if loaded_now:
                 for key in tuple(sys.modules):
                     if key == module_name or key.startswith(module_name + "."):
                         sys.modules.pop(key, None)
 
-            _log.warning(f"SKILL [{skill_name}] 未找到附属工具，加载失败")
-            raise ImportError
+            raise
 
         return detected_tools, detected_classes
 
@@ -1144,7 +1196,11 @@ class SkillManager:
 
             parsed_classes.add(_class)
             _class_name = class_names.get(_class, _class.__name__)
-            _object_methods = {}
+            _current_obj = tools_result.object_methods.get(_class)
+            if _current_obj is None:
+                _current_obj = ObjectToolsMethods(hook_class=_class)
+                tools_result.object_methods[_class] = _current_obj
+
             for _method_name, _method in self._parse_class_methods(_class).items():
                 _capability_name = f"{_class_name}.{_method_name}"
                 if self._is_private_capability(_capability_name):
@@ -1161,18 +1217,12 @@ class SkillManager:
                     tools_result.forbidden_tools[_capability_name] = "WHITELIST"
                     continue
 
-                _object_methods[_method_name] = _method
+                _method_type, _detected_classes = self._check_object_tool(_method)
+                if _method_type == "NESTED":
+                    tools_result.forbidden_tools[_capability_name] = "NESTED_OBJECT_RETURN"
+                    continue
 
-            _current_obj = tools_result.object_methods.get(_class)
-            if _current_obj is None:
-                _current_obj = ObjectToolsMethods(
-                    hook_class=_class,
-                    methods=_object_methods,
-                )
-                tools_result.object_methods[_class] = _current_obj
-
-            for _method_name, _method in _object_methods.items():
-                _, _detected_classes = self._check_object_tool(_method)
+                _current_obj.methods[_method_name] = _method
                 if _detected_classes:
                     _current_obj.sub_object_methods[_method_name] = list(_detected_classes)
                     for _sub_class in _detected_classes:
@@ -1195,6 +1245,7 @@ class SkillManager:
             else:
                 # 递归注册
                 tools_result.object_tools[tool_name] = tool
+                tools_result.object_return_classes[tool_name] = detected_classes
                 classes.update(detected_classes)
                 for valid_class in detected_classes:
                     __object_methods_recursion(valid_class)
@@ -1202,8 +1253,6 @@ class SkillManager:
         # objects 中显式声明的运行时类可以开放自身的公开能力。
         for configured_class in configured_classes or ():
             __object_methods_recursion(configured_class)
-
-        # 用 wrapper 包装成普通工具
 
     @staticmethod
     def _check_object_tool(
@@ -1394,6 +1443,9 @@ class SkillManager:
         new_skill.md_title_tree = {data.name: title_tree}
 
         self.skills[new_skill.name] = new_skill
+        if self._check_skill_addition_tools(new_skill):
+            self._load_skill_addition_tools(new_skill)
+
         return new_skill
 
     @staticmethod

@@ -8,8 +8,10 @@ __version__ = "0.1.0"
 import time
 import inspect
 import json
+import heapq
 
 from functools import reduce, wraps
+from itertools import count
 from math import ceil, isfinite
 from operator import or_
 from dataclasses import dataclass
@@ -21,6 +23,7 @@ from typing import (
     Awaitable,
     Any,
     Literal,
+    TYPE_CHECKING,
     TypedDict,
     Union,
     get_args,
@@ -31,7 +34,11 @@ from typing import (
 
 from TIYA.time_id import next_time_id
 from TIYA.config import SETTING_CFG
+from TIYA.llm.tool_schema import build_tool_payloads
 from TIYA.logger import get_logger
+
+if TYPE_CHECKING:
+    from TIYA.agent.agent_skill import ObjectToolsMethods
 
 _log = get_logger()
 
@@ -106,7 +113,10 @@ class ObjectProxy:
 
         return self._hook_object.__name__
 
-    def expired_at(self, now: float | None = None) -> str:
+    def expire_at_timestamp(self) -> float:
+        return self.renewal_time + self.ttl
+
+    def expire_at(self, now: float | None = None) -> str:
         """返回自动回收的提示字符串，主要是 LLM 阅读友好"""
         if now is None:
             now = time.time()
@@ -186,19 +196,48 @@ class _ObjectInfoResult(TypedDict):
     methods: list[str]
 
 
+class _ObjectToolSchemaResult(TypedDict):
+    object_id: str
+    object_class_name: str
+    source_skill_name: str
+    source_tool_name: str
+    schema: dict
+    message: str
+
+
+class _ObjectExecuteResult(TypedDict):
+    object_id: str
+    object_class_name: str
+    source_skill_name: str
+    source_tool_name: str
+    exceptions: list[str]
+    result: Any
+    message: str
+
+
+class _ObjectKillResult(TypedDict):
+    object_id: list[str]
+    message: str
+
+
 class AgentObjectToolManager:
     """类对象方法管理器"""
-
+    COUNTER = count()
     def __init__(self):
         # 数据结构
         self.object_tools: dict[str, dict[str, AgentObjectTool]] = {}  # {skill_name: {method_name: 对象工具封装}}，这个管注册
-        self._hook_objects: dict[str, ObjectProxy] = {}  # {object_id: 托管对象}
-        self._skill_to_objects_mapping: dict[str, dict[str, set[str]]] = {}  # {skill_name: {method_name: {object_id}}}，这个管运行
+        self._hook_objects: dict[str, ObjectProxy] = {}  # {object_id: 托管对象},这个管运行
         self._object_identity_mapping: dict[int, str] = {}  # {id(object): object_id}
+        self._method_catalogs: dict[str, dict[type, ObjectToolsMethods]] = {}
+        self._ttl_heap = []
 
     # =========================================================
     # 框架逻辑
     # =========================================================
+
+    def set_method_catalog(self, skill_name: str, classes: dict[type, ObjectToolsMethods]) -> None:
+        """保存 Skill 已过滤的对象方法目录。"""
+        self._method_catalogs[skill_name] = classes
 
     def register(
             self,
@@ -261,6 +300,7 @@ class AgentObjectToolManager:
 
             wrapped = wraps(func)(_sync_tool_wrapper)
 
+        # noinspection PyUnresolvedReferences
         wrapped.__annotations__ = {
             **func.__annotations__,
             "return": contract.exposed_annotation,
@@ -395,6 +435,8 @@ class AgentObjectToolManager:
         now = time.time()
         identity = id(result)
         known_id = self._object_identity_mapping.get(identity)
+
+        # 存在就续期
         if known_id is not None:
             known_proxy = self._hook_objects.get(known_id)
             if (
@@ -409,7 +451,7 @@ class AgentObjectToolManager:
         while object_id in self._hook_objects:
             object_id = f"obj:{skill_name}:{source_name}:{next_time_id()}"
 
-        self._hook_objects[object_id] = ObjectProxy(
+        self._hook_objects[object_id] = proxy = ObjectProxy(
             _hook_object=result,
             source_skill_name=skill_name,
             source_method_name=source_name,
@@ -419,10 +461,7 @@ class AgentObjectToolManager:
             object_id=object_id,
         )
         self._object_identity_mapping[identity] = object_id
-        self._skill_to_objects_mapping.setdefault(skill_name, {}).setdefault(
-            source_name,
-            set(),
-        ).add(object_id)
+        heapq.heappush(self._ttl_heap, (proxy.expire_at_timestamp(), next(self.COUNTER), object_id))
         return object_id
 
     @staticmethod
@@ -548,15 +587,46 @@ class AgentObjectToolManager:
 
     def _drain_expired_object(self):
         """回收已经过期的对象"""
-        deleted = []
-        now = time.time()
-        for object_id, proxy in self._hook_objects.items():
-            if proxy.expired(now):
-                proxy.kill()
-                deleted.append(object_id)
 
-        for object_id in deleted:
+        # 直接用堆，O(1)检查
+        now = time.time()
+        while self._ttl_heap[0][0] < now:
+            _, _, object_id = heapq.heappop(self._ttl_heap)
+            proxy = self._hook_objects.get(object_id)
+            if proxy is None:
+                continue
+
+            # 判断是否真的过期，不然就重新推进去，重复也没关系
+            if not proxy.expired(now):
+                heapq.heappush(self._ttl_heap, (proxy.expire_at_timestamp(), next(self.COUNTER), object_id))
+                continue
+
             self._hook_objects.pop(object_id, None)
+            self._object_identity_mapping.pop(id(proxy.object), None)
+            proxy.kill()
+
+    def _kill_proxy(self, object_id: str):
+        """不报错方法，对象不存在会静默退出"""
+        proxy = self._hook_objects.get(object_id)
+        if proxy is None:
+            return
+
+        self._hook_objects.pop(object_id, None)
+        self._object_identity_mapping.pop(id(proxy.object), None)
+        proxy.kill()
+
+    # =========================================================
+    # 模块接口，不直接给 LLM
+    # =========================================================
+
+    def create_proxy(
+            self,
+            obj: type,
+            skill_name: str,
+            method_name: str
+    ) -> str:
+        """托管一个对象，返回 object_id，提供给外部使用"""
+        return self._store_object(result=obj, skill_name=skill_name, source_name=method_name)
 
     # =========================================================
     # 对象方法通用接口，直接对接 LLM
@@ -567,7 +637,7 @@ class AgentObjectToolManager:
         读取指定对象属性.
         :param object_id: 对象id.
         :param attribute: 属性名，不支持私有属性.
-        :return: 成功: 一个结果字典; 失败: 抛出异常.
+        :return: 成功: 操作结果字典; 失败: 抛出异常.
         """
         if attribute.startswith('_'):
             raise ObjectToolAttributeError("对象工具不允许访问私有属性")
@@ -602,7 +672,7 @@ class AgentObjectToolManager:
         :param object_id: 对象id.
         :param attribute: 属性名，不支持私有属性/不存在的属性.
         :param value: 新值.
-        :return: 成功: 一个结果字典; 失败: 抛出异常
+        :return: 成功: 操作结果字典; 失败: 抛出异常
         """
         if attribute.startswith('_'):
             raise ObjectToolAttributeError("对象工具不允许修改私有属性")
@@ -638,7 +708,7 @@ class AgentObjectToolManager:
         给指定对象设置新的自动回收 TTL，以当前时间为起点计算.
         :param object_id: 对象id.
         :param new_ttl: 新的 TTL，单位为秒.
-        :return: 成功: 一个结果字典; 失败: 抛出异常
+        :return: 成功: 操作结果字典; 失败: 抛出异常
         """
         if isinstance(new_ttl, bool) or not isinstance(new_ttl, (int, float)):
             raise TypeError("new_ttl 必须是数值")
@@ -652,11 +722,14 @@ class AgentObjectToolManager:
 
         proxy.ttl = new_ttl
         proxy.renew()
+
+        # 直接推入一个新的
+        heapq.heappush(self._ttl_heap, (proxy.expire_at_timestamp(), next(self.COUNTER), proxy.object_id))
         return _ObjectRenewResult(
             success=True,
             object_id=object_id,
             ttl=proxy.ttl,
-            expires_at=proxy.expired_at()
+            expires_at=proxy.expire_at()
         )
 
     def get_active_object_list(self) -> dict:
@@ -693,23 +766,102 @@ class AgentObjectToolManager:
             object_class_name=proxy.class_name,
             source_skill_name=proxy.source_skill_name,
             source_tool_name=proxy.source_method_name,
-            expired_at=proxy.expired_at(now),
+            expired_at=proxy.expire_at(now),
             attributes=attributes,
             methods=methods
         )
 
-    def get_object_method_schema(self, object_id: str, method_name: str) -> dict:
-        """获取指定对象方法的详细签名，具体使用 schema"""
-        ...
+    def get_object_method_schema(self, object_id: str, method_name: str) -> _ObjectToolSchemaResult:
+        """
+        获取指定对象的指定方法的详细调用 schema.
+        :param object_id: 对象id.
+        :param method_name: 对象方法名，可先调用 `get_object_info` 获取.
+        :return: 成功: 操作结果字典; 失败: 抛出异常
+        """
+        proxy = self._get_object_proxy(object_id)
+        obj = proxy.object
+        if obj is None:
+            raise ObjectToolProxyNotFoundError(object_id)
 
-    async def object_method_executor(self, object_id: str, method_name: str, arguments: dict) -> Any:
-        """执行对象方法"""
-        ...
+        obj_class = type(obj)
+        classes = self._method_catalogs.get(proxy.source_skill_name, {})
+        directory = classes.get(obj_class)
+        if method_name.startswith('_') or directory is None or method_name not in directory.methods:
+            raise ObjectToolAttributeError(f"对象 [{object_id}] 没有可用方法 [{method_name}]")
 
-    def kill_object(self, object_id):
-        """回收指定对象"""
-        ...
+        # 绑定目录中登记的描述器，避免取值时执行实例上的 property 或 __getattr__。
+        raw = inspect.getattr_static(directory.hook_class, method_name, None)
+        func = raw.__func__ if isinstance(raw, (classmethod, staticmethod)) else raw
+        if func is not directory.methods[method_name]:
+            raise ObjectToolAttributeError(f"对象 [{object_id}] 方法 [{method_name}] 已变更")
 
-    def kill_object_many(self, skill_name: str, method_name: str):
-        """批量回收对象"""
-        ...
+        method = raw.__get__(obj, obj_class)
+        schema_target = method
+        return_classes = directory.sub_object_methods.get(method_name, ())
+        message = f"此为系统自动生成的对象工具 '{method_name}' 的 schema，适用同一个 SKILL 下同一个类的所有对象。"
+        if return_classes:
+            signature = inspect.signature(method)
+            hints = get_type_hints(method, include_extras=True)
+            exposed_return = self._replace_object_annotation(
+                hints.get("return", signature.return_annotation),
+                frozenset(return_classes),
+            )
+
+            @wraps(method)
+            def schema_view(*args, **kwargs):
+                return method(*args, **kwargs)
+
+            schema_view.__annotations__ = {**hints, "return": exposed_return}
+            schema_view.__signature__ = signature.replace(return_annotation=exposed_return)
+            schema_target = schema_view
+            message += "方法返回的对象会转换为可继续使用的 object_id 字符串。"
+
+        schema = build_tool_payloads(schema_target)["openai"]["function"]
+        schema["name"] = method_name
+        proxy.renew()
+        return _ObjectToolSchemaResult(
+            object_id=object_id,
+            object_class_name=obj_class.__name__,
+            source_skill_name=proxy.source_skill_name,
+            source_tool_name=proxy.source_method_name,
+            schema=schema,  # type: ignore
+            message=message,
+        )
+
+    def kill_object(self, object_id) -> _ObjectKillResult:
+        """
+        输入 object_id 显式回收对象，回收后的对象无法再调用.
+        :param object_id: 已托管对象的 ID.
+        :return: 操作结果字典
+        """
+        self._kill_proxy(object_id)
+        return _ObjectKillResult(
+            object_id=[object_id],
+            message="已回收以上对象"
+        )
+
+    def kill_object_many(self, skill_name: str, method_name: str = "") -> _ObjectKillResult:
+        """
+        根据 SKILL 和工具名字批量回收对象，每次调用最多指定一个 SKILL，回收后的对象无法再调用.
+        :param skill_name: 必须传入.
+        :param method_name: 可选，若不传入，则回收指定 SKILL 下的所有对象; 若传入，则回收该 SKILL 下所有由指定工具生成的对象.
+        :return: 操作结果字典
+        """
+        select = [proxy for proxy in self._hook_objects.values() if proxy.source_skill_name == skill_name]
+        if method_name:
+            select = [proxy for proxy in select if proxy.source_method_name == method_name]
+
+        if not select:
+            return _ObjectKillResult(
+                object_id=[],
+                message="未找到符合要求的对象"
+            )
+
+        object_ids = [proxy.object_id for proxy in select]
+        for oid in object_ids:
+            self._kill_proxy(oid)
+
+        return _ObjectKillResult(
+            object_id=object_ids,
+            message="已回收以上对象"
+        )
