@@ -1,19 +1,24 @@
 from __future__ import annotations
 __version__ = "0.1.0"
 
-from typing import TYPE_CHECKING
+import asyncio
+import json
+from io import StringIO
+from typing import Callable, TYPE_CHECKING
 from datetime import datetime
 from threading import RLock
-from pathlib import Path
 from tzlocal import get_localzone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.base import BaseTrigger
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.job import Job
+from apscheduler.jobstores.base import JobLookupError
 from zoneinfo import ZoneInfo
 
+from TIYA.executor import AGENT_EXECUTOR
 from TIYA.logger import get_logger
+from .agent_store import AgentStore, ScheduledTaskRecord
 
 if TYPE_CHECKING:
     from .agent_structure import AgentScheTask, Trigger, AgentScheTaskManage
@@ -44,7 +49,13 @@ class AsyncSchedulerManager:
     异步定时任务管理器
     采用APScheduler(v3.11)
     """
-    def __init__(self, agent_id: str, tasks_manager: AgentScheTaskManage, persist_path: Path, timezone: str = None):
+    def __init__(
+            self,
+            agent_id: str,
+            tasks_manager: AgentScheTaskManage,
+            store: AgentStore,
+            timezone: str | None = None,
+    ):
         try:
             if timezone is None:
                 timezone = get_localzone()
@@ -56,43 +67,67 @@ class AsyncSchedulerManager:
             timezone = ZoneInfo("Asia/Shanghai")
 
         self.tz = timezone
-        self.persist_path = persist_path
+        self.store = store
         self.agent_id = agent_id
         self.scheduler = AsyncIOScheduler(timezone=timezone)
         self.tasks_manager = tasks_manager
-        self._file_lock = RLock()
+        self._job_lock = RLock()
 
-    async def start(self):
+    async def start(self, functions: dict[str, Callable]) -> None:
+        loop = asyncio.get_running_loop()
+        records = await loop.run_in_executor(AGENT_EXECUTOR, self.store.load_schedules)
+        self.tasks_manager.from_dict(
+            {task_id: record["task"] for task_id, record in records.items()}, functions
+        )
+        jobs = [
+            records[task_id]["job"]
+            for task_id in self.tasks_manager.tasks
+        ]
         self.scheduler.start(paused=True)
-        self.load_task()
+        try:
+            self.scheduler.import_jobs(StringIO(json.dumps({"version": 1, "jobs": jobs})))
+            for job in self.scheduler.get_jobs():
+                job._scheduler = self.scheduler
+                job._jobstore_alias = "default"
+                job.modify(args=[job.id, self.agent_id])
+
+        except Exception:
+            self.scheduler.shutdown(wait=False)
+            raise
+
         self.scheduler.resume()
 
-    async def shutdown(self):
-        self.save_task()
-        self.scheduler.shutdown(wait=False)
-
-    def save_task(self):
-        with self._file_lock:
-            temp_file = self.persist_path.with_name(f"{self.persist_path.name}.tmp")
-            self.scheduler.export_jobs(str(temp_file))
-            if temp_file.is_file():
-                temp_file.replace(self.persist_path)
-
-            try:
-                temp_file.unlink(missing_ok=True)
-
-            except:
-                pass
-
-    def load_task(self):
-        if not self.persist_path.is_file():
+    async def shutdown(self) -> None:
+        if not self.scheduler.running:
             return
 
-        self.scheduler.import_jobs(str(self.persist_path))
-        for job in self.scheduler.get_jobs():
-            job._scheduler = self.scheduler
-            job._jobstore_alias = "default"
-            job.modify(args=[job.id, self.agent_id])
+        self.scheduler.pause()
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(AGENT_EXECUTOR, self.save_task)
+
+        finally:
+            self.scheduler.shutdown(wait=False)
+
+    def save_task(self) -> None:
+        """成对保存定时任务定义和运行状态，包括暂停的任务。"""
+        with self._job_lock:
+            if not self.scheduler.running:
+                return
+
+            exported = StringIO()
+            self.scheduler.export_jobs(exported)
+            records: dict[str, ScheduledTaskRecord] = {}
+            for job in json.loads(exported.getvalue())["jobs"]:
+                task = self.tasks_manager.tasks.get(job["id"])
+                if task is None:
+                    continue
+
+                definition = task.to_dict()
+                definition["paused"] = job["next_run_time"] is None
+                records[job["id"]] = {"task": definition, "job": job}
+
+            self.store.save_schedules(records)
 
     def _normalize_dt(self, dt: datetime) -> datetime:
         if dt.tzinfo is None:
@@ -129,7 +164,7 @@ class AsyncSchedulerManager:
     # 增
     def add_job(self, task: AgentScheTask) -> Job:
         trigger = self._parse_trigger(task.trigger_spec)
-        with self._file_lock:
+        with self._job_lock:
             if self.tasks_manager.is_exist(task):
                 raise ScheduleTaskExistError(f"id: [{task.id}], name: [{task.name}]")
 
@@ -157,7 +192,7 @@ class AsyncSchedulerManager:
 
     # 删
     def remove_job(self, task: AgentScheTask | str):
-        with self._file_lock:
+        with self._job_lock:
             job = self.check_job(task)
             if job is not None:
                 self.scheduler.remove_job(job.id)
@@ -165,19 +200,28 @@ class AsyncSchedulerManager:
             self.tasks_manager.remove(task)
             self.save_task()
 
-    # 改
-    def edit_job(self, task: AgentScheTask):
-        job = self.scheduler.get_job(task.id)
-        if job is None:
+    def discard_orphan_job(self, job_id: str) -> None:
+        """状态刷新只清理内存 job，后台保存会同步过滤缺失定义的记录。"""
+        if job_id in self.tasks_manager.tasks:
             return
 
-        trigger = self._parse_trigger(task.trigger_spec)
-        changes = {
-            "trigger": trigger,
-            "name": task.name,
-        }
-        self.scheduler.modify_job(job.id, **changes)
-        self.save_task()
+        try:
+            self.scheduler.remove_job(job_id)
+
+        except JobLookupError:
+            pass
+
+    # 改
+    def edit_job(self, task: AgentScheTask):
+        with self._job_lock:
+            job = self.scheduler.get_job(task.id)
+            if job is None:
+                return
+
+            self.scheduler.modify_job(
+                task.id, trigger=self._parse_trigger(task.trigger_spec), name=task.name
+            )
+            self.save_task()
 
     # 查
     def list_job(self) -> list[Job]:
@@ -191,17 +235,19 @@ class AsyncSchedulerManager:
         return self.scheduler.get_job(task)
 
     def pause_job(self, task: AgentScheTask | str):
-        job = self.check_job(task)
-        if job is None:
-            return
+        with self._job_lock:
+            job = self.check_job(task)
+            if job is None:
+                return
 
-        self.scheduler.pause_job(job.id)
-        self.save_task()
+            self.scheduler.pause_job(job.id)
+            self.save_task()
 
     def resume_job(self, task: AgentScheTask | str):
-        job = self.check_job(task)
-        if job is None:
-            return
+        with self._job_lock:
+            job = self.check_job(task)
+            if job is None:
+                return
 
-        self.scheduler.resume_job(job.id)
-        self.save_task()
+            self.scheduler.resume_job(job.id)
+            self.save_task()

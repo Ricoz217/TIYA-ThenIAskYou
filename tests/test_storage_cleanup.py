@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from TIYA.agent.agent_store import AgentSnapshot, AgentStore
 from TIYA.storage_cleanup import (
     CleanupPolicy,
     CleanupBreakdown,
@@ -466,3 +467,30 @@ def test_auto_cleanup_logs_failure_and_keeps_schedule_alive() -> None:
         logger.debug.assert_called_once()
 
     asyncio.run(run_test())
+
+
+def test_cleanup_removes_sqlite_checkpoints_for_inactive_agents(tmp_path) -> None:
+    async def run() -> None:
+        service, (groups, private, _) = _service(tmp_path)
+        snapshot = AgentSnapshot(tasks={}, events=[], context={})
+        group = AgentStore(groups / "100")
+        user = AgentStore(private / "200")
+        for store in (group, user):
+            for day in range(10, 17):
+                store.save_checkpoint(snapshot, datetime(2026, 7, day, 12).timestamp())
+
+        plan = await service.scan()
+        assert plan.summary.group_checkpoints.records == 2
+        assert plan.summary.private_checkpoints.records == 2
+        assert plan.summary.total.files == 0
+        assert plan.summary.total.bytes == 0
+
+        first = await service.execute(plan)
+        second = await service.execute(plan)
+        assert first.deleted.total.records == 4
+        assert second.skipped_records == 4
+        assert group.latest_checkpoint() is not None
+        assert user.latest_checkpoint() is not None
+        assert (await service.scan()).summary.total.records == 0
+
+    asyncio.run(run())

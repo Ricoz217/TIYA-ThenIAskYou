@@ -17,6 +17,7 @@ from uuid import uuid4
 
 ShellMode = Literal["manual", "on_output", "interval"]
 ShellBackend = Literal["host", "docker"]
+ShellType = Literal["powershell", "bash"]
 
 
 class EventSink(Protocol):
@@ -260,8 +261,11 @@ class ShellSession:
             enqueue: EventSink | None,
             released: Callable[[ShellSession], Awaitable[None]],
             allowed: Callable[[], bool],
+            *,
+            shell_type: ShellType,
     ):
         self._process = process
+        self._shell_type = shell_type
         self._container = container
         self._pidfile = pidfile
         self._mode = mode
@@ -333,7 +337,7 @@ class ShellSession:
             stderr=asyncio.subprocess.PIPE, **process_options,
         )
         session = cls(process, container, pidfile, mode, interval, notify_tail_lines, idle_seconds,
-                      enqueue, released, allowed)
+                      enqueue, released, allowed, shell_type="powershell" if powershell else "bash")
         assert process.stdout is not None and process.stderr is not None and process.stdin is not None
         session._background = [
             asyncio.create_task(session._drain(process.stdout, "stdout")),
@@ -461,6 +465,13 @@ class ShellSession:
             "running": self._process.returncode is None and self._close_task is None,
             "returncode": self._process.returncode,
         }
+
+    async def get_shell_type(self) -> ShellType:
+        """
+        查询当前终端类型。首次发送命令前调用，用返回值选择命令语法。
+        :return: `powershell` 或 `bash`。
+        """
+        return self._shell_type
 
     async def write_stdin(self, text: str, newline: bool = True) -> ShellWriteResult:
         """

@@ -18,7 +18,7 @@ AUTOMAPPING_EXECUTOR = ThreadPoolExecutor(
 
 # LLM 的 SQLite、token 估算及图片编解码共用此池；不占用 asyncio 默认池。
 # 调整这里的 max_workers 即可限制整个进程的 LLM 同步工作并发数。
-LLM_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="llm")
+LLM_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="llm")
 
 
 def shutdown_all() -> None:

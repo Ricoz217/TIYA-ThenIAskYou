@@ -11,7 +11,6 @@ import time
 import heapq
 import contextvars
 from datetime import datetime
-from pathlib import Path
 from collections import deque
 from dataclasses import dataclass, field, asdict
 from typing import Callable, Awaitable, Any, TYPE_CHECKING
@@ -875,23 +874,11 @@ class AgentHistory:
 
 class AgentHistoryManager:
     """负责整个Agent历史，事件制。支持回滚、快照"""
-    def __init__(self, save_path: Path, max_history: int = None):
+    def __init__(self, max_history: int | None = None):
         if max_history is None:
-            max_history = SETTING_CFG.Agent.MaxAgentHistory  # 默认1000
+            max_history = SETTING_CFG.Agent.MaxAgentHistory
 
-        self._max_history = max_history
-        self._save_path = save_path
-        self.checkpoint_path = save_path / "checkpoint"
-        self.checkpoint_path.mkdir(parents=True, exist_ok=True)
-        self.history_file = save_path / "agent_history.json"
-        self.task_file = save_path / "agent_tasks.json"
-        self.schedule_task_file = save_path / "schedule_task.json"
-        self.current_context_file = save_path / "context_current.json"
-        self.context_history_file = save_path / "context_history.json"
-        # 旧版上下文文件，仅用于兼容加载。
-        self.context_file = save_path / "context.json"
-        self.history: deque[AgentHistory] = deque(maxlen=self._max_history)
-        self.checkpoint: deque[tuple[str, Path]] = deque(maxlen=5)
+        self.history: deque[AgentHistory] = deque(maxlen=max_history)
 
     def task_create(self, data: Any, eid: str = ""):
         new_event = AgentHistory(HistoryType.TASK_CREATE, data, eid)

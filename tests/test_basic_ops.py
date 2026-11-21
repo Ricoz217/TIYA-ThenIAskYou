@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -47,6 +48,50 @@ def test_workspace_operations_reject_outside_paths(tmp_path):
     assert outside.read_text(encoding="utf-8") == "untouched"
     assert tools.delete_file("draft.txt") == "draft.txt"
     assert tools.list_dir()["entries"] == []
+
+
+@pytest.mark.skipif(shutil.which("rg.exe" if os.name == "nt" else "rg") is None, reason="rg executable is unavailable")
+def test_rg_searches_names_and_contents_without_a_terminal(tmp_path):
+    root = tmp_path / "temp"
+    images = root / "images"
+    images.mkdir(parents=True)
+    (images / "dragon.png").write_bytes(b"image")
+    (images / "other.jpg").write_bytes(b"image")
+    (images / "notes.txt").write_text("unrelated\nDRAGON profile\n", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("dragon outside", encoding="utf-8")
+    os.link(outside, images / "alias.txt")
+    ops = BasicOps(root, "disable", None)
+
+    names = asyncio.run(ops.rg(["--files", "-g", "*dragon*"], path="images"))
+    assert names == {"stdout": "images/dragon.png\n", "stderr": "", "exit_code": 0, "truncated": False}
+    content = asyncio.run(ops.rg(["-niF", "dragon"], path="images"))
+    assert content == {"stdout": "images/notes.txt:2:DRAGON profile\n", "stderr": "", "exit_code": 0, "truncated": False}
+    missing = asyncio.run(ops.rg(["-F", "outside"], path="images"))
+    assert missing == {"stdout": "", "stderr": "", "exit_code": 1, "truncated": False}
+
+    (images / "large.txt").write_text("dragon\n" * 6000, encoding="utf-8")
+    limited = asyncio.run(ops.rg(["-F", "dragon"], path="images/large.txt"))
+    assert limited["truncated"] is True
+    assert len(limited["stdout"].encode("utf-8")) <= 32 * 1024
+    assert set(limited["stdout"].splitlines()) == {"images/large.txt:dragon"}
+
+
+@pytest.mark.parametrize("args", [
+    ["--pre=anything", "pattern"], ["-L", "pattern"], ["-f", "patterns.txt"],
+    ["-n", "pattern", "../outside.txt"], ["--files", "../outside.txt"],
+])
+def test_rg_rejects_nonsearch_flags_and_paths_in_args(tmp_path, args):
+    with pytest.raises(ValueError):
+        asyncio.run(BasicOps(tmp_path, "disable", None).rg(args))
+
+
+def test_rg_rejects_path_outside_workspace(tmp_path):
+    root = tmp_path / "temp"
+    root.mkdir()
+    ops = BasicOps(root, "disable", None)
+    with pytest.raises(PermissionError):
+        asyncio.run(ops.rg(["--files"], path=".."))
 
 
 def test_delete_file_requires_confirmation_before_removing_a_directory(tmp_path):
@@ -853,6 +898,9 @@ def test_basic_ops_registers_directly_and_protects_the_packaged_skill(tmp_path, 
     assert shell_schema["returns"] == {"type": "string"}
     assert shell_schema["parameters"]["properties"]["ttl_seconds"]["default"] == 900
     assert skill.tools["list_dir"] == ops.list_dir
+    rg_schema = agent.load_external_tool("basic_ops", "rg")
+    assert rg_schema["parameters"]["required"] == ["args"]
+    assert skill.tools["rg"] == ops.rg
     delete_parameters = agent.load_external_tool("basic_ops", "delete_file")["parameters"]
     assert delete_parameters["required"] == ["path"]
     assert delete_parameters["properties"]["directory_mode"]["type"] == "boolean"
@@ -966,6 +1014,11 @@ def test_shell_can_run_through_existing_agent_tasks(tmp_path, monkeypatch):
                 "arguments": {"output_mode": "on_output", "ttl_seconds": 30},
             })
             assert isinstance(object_id, str)
+            shell = await call("object_method_executor", "shell-type", {
+                "object_id": object_id, "method_name": "get_shell_type", "arguments": {},
+            })
+            assert shell["object_id"] == object_id
+            assert shell["result"] == ("powershell" if os.name == "nt" else "bash")
             result = await call("object_method_executor", "write", {
                 "object_id": object_id, "method_name": "write_stdin", "arguments": {"text": "echo agent_worker"},
             })

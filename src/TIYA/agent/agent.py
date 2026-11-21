@@ -21,17 +21,18 @@ from functools import partial
 from datetime import datetime
 from uuid import uuid4
 from TIYA.logger import get_logger, BlockHandle
-from TIYA.re_filter import _checkpoint_filter, _date_dir_filter
 from TIYA.config import SETTING_CFG, PROMPTS_DIR, BASE_SKILL_DIR
 from TIYA.executor import AGENT_EXECUTOR
 from TIYA.params_validator import validate_tool_arguments
-from TIYA.utils import atomic_save_json, find_path_by_time_sequence, debug
+from TIYA.utils import debug
 from TIYA.agent.agent_prompt import AgentPrompt
 from TIYA.agent.agent_structure import (AgentTask, AgentScheTask, AgentTaskQueue, AgentHistoryManager, AgentContext,
                                         AgentHistory, Trigger, AgentScheTaskManage, _ts_done, SubTaskError,
                                         translate_task_status, CallbackMode, SummaryHint)
 from TIYA.agent.agent_structure import HistoryType as HT
 from TIYA.agent.agent_runtime import AgentWorkerManager
+from TIYA.agent.agent_goal import AgentGoalManager
+from TIYA.agent.agent_store import AgentSnapshot, AgentStore
 from TIYA.agent.agent_skill import ObjectToolsMethods, SkillManager
 from TIYA.agent.agent_object_tool import (
     _ObjectExecuteResult, ObjectReturnContract, ObjectToolError, ObjectToolAttributeError,
@@ -121,11 +122,13 @@ class BaseAgent:
         self._terminal_mode = terminal_mode
 
         # 数据结构
-        self._history = AgentHistoryManager(self._data_path)
+        self._history = AgentHistoryManager()
+        self._store = AgentStore(self._data_path)
+        self._goals = AgentGoalManager(self._store)
         self._task_queue = AgentTaskQueue()
         self._schedule_tasks = AgentScheTaskManage()
         self._context = AgentContext()
-        self._scheduler = AsyncSchedulerManager(self.id, self._schedule_tasks, self._history.schedule_task_file)
+        self._scheduler = AsyncSchedulerManager(self.id, self._schedule_tasks, self._store)
         self._skills = SkillManager(
             self._data_path,
             self.level,
@@ -421,13 +424,11 @@ class BaseAgent:
         self._load_prompt()
         self._skills.initiate()
         self._load_basic_ops()
-        await self._load_task()
-        self._load_history()
-        self._load_context()
+        self._load_goal_skill()
+        self._load_websearch()
+        await self._load_state()
         self.control.replace_context(self._context.current_window)
-        self._load_checkpoint()
-        await self._load_websearch()
-        await self._scheduler.start()
+        await self._scheduler.start(self._functions)
         self._update_scheduled_tasks()
         if not self._last_call_ids:
             self._clear_lost_tool_call()
@@ -522,6 +523,7 @@ class BaseAgent:
             await asyncio.gather(self._tool_event_task, return_exceptions=True)
 
         self._tool_events.clear()
+        # 保存仍在执行的任务，重启后由队列按既有规则恢复。
         await self.save_agent_async(save_context_history=True)
         await self.control.close()
         await self._scheduler.shutdown()
@@ -546,271 +548,94 @@ class BaseAgent:
     # 持久化，存储和读取本地文件还原Agent
     # =========================================================
 
-    def _save_history(self, dt: datetime = None, snapshot: list[AgentHistory] = None):
-        if dt is None:
-            dt = datetime.now()
-
-        save_path = self._history.history_file
-        history = snapshot or list(self._history.history)
-        dump_content = {
-            "update": f"{dt:%x_%X}",
-            "description": "此文件为Agent的操作历史",
-            "version": "0.1.0",
-            "data": [his.to_dict() for his in history]
-        }
-        try:
-            atomic_save_json(dump_content, save_path)
-
-        except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 保存历史记录出错: {E}")
-            self._logger.debug(traceback.format_exc())
-
-    def _save_task(self, dt: datetime = None):
-        if dt is None:
-            dt = datetime.now()
-
-        save_path = self._history.task_file
-        dump_content = {
-            "update": f"{dt:%x_%X}",
-            "description": "此文件为Agent任务列表",
-            "version": "0.1.0",
-            "data": {
-                "tasks": self._task_queue.to_dict(),
-                "scheduler": self._schedule_tasks.to_dict()
+    def _persistence_snapshot(self, *, save_context_history: bool = False) -> AgentSnapshot:
+        history = None
+        if save_context_history:
+            history = {
+                key: context.to_dict()
+                for key, context in self._context.window_history.items()
             }
-        }
-        try:
-            atomic_save_json(dump_content, save_path)
 
-        except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 保存任务列表出错: {E}")
+        return AgentSnapshot(
+            tasks=self._task_queue.to_dict(),
+            events=[event.to_dict() for event in self._history.history],
+            context=self._context.current_window.to_dict(),
+            context_history=history,
+        )
+
+    def _save_snapshot(self, snapshot: AgentSnapshot) -> None:
+        try:
+            self._store.save_state(snapshot)
+
+        except Exception as exc:
+            self._logger.error(f"{self._log_prefix()} 保存 Agent 状态失败: {exc}")
             self._logger.debug(traceback.format_exc())
 
-    def _save_schedule_task(self):
         try:
             self._scheduler.save_task()
 
-        except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 保存定时任务出错: {E}")
+        except Exception as exc:
+            self._logger.error(f"{self._log_prefix()} 保存定时任务失败: {exc}")
             self._logger.debug(traceback.format_exc())
 
-    def _save_current_context(self, dt: datetime = None):
-        if dt is None:
-            dt = datetime.now()
+    def save_agent(self, *, save_context_history: bool = False) -> None:
+        """同步保存 Agent 状态，供工作线程和同步调用方使用。"""
+        self._save_snapshot(self._persistence_snapshot(save_context_history=save_context_history))
 
-        save_path = self._history.current_context_file
-        dump_content = {
-            "update": f"{dt:%x_%X}",
-            "description": "此文件为Agent的当前上下文",
-            "version": "0.1.0",
-            "data": self._context.current_window.to_dict()
-        }
-        try:
-            atomic_save_json(dump_content, save_path)
-
-        except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 保存当前上下文出错: {E}")
-            self._logger.debug(traceback.format_exc())
-
-    def _save_context_history(self, dt: datetime = None, snapshot: dict[str, Context] = None):
-        if dt is None:
-            dt = datetime.now()
-
-        context_history = snapshot or self._context.window_history.copy()
-        save_path = self._history.context_history_file
-        dump_content = {
-            "update": f"{dt:%x_%X}",
-            "description": "此文件为Agent的历史上下文",
-            "version": "0.1.0",
-            "data": {key: context.to_dict() for key, context in context_history.items()}
-        }
-        try:
-            atomic_save_json(dump_content, save_path)
-
-        except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 保存历史上下文出错: {E}")
-            self._logger.debug(traceback.format_exc())
-
-    def _save_checkpoint(self, dt: datetime = None, snapshot: dict = None):
-        if dt is None:
-            dt = datetime.now()
-
-        if snapshot is not None:
-            pending_tasks: dict[str, AgentTask] = snapshot["tasks"]
-            pending_accomplished: dict[str, AgentTask] = snapshot["accomplished"]
-            pending_history: list[AgentHistory] = snapshot["history"]
-            pending_context_history: dict[str, Context] = snapshot["context_history"]
-
-        else:
-            pending_tasks = self._task_queue.tasks.copy()
-            pending_accomplished = self._task_queue.accomplished_task.copy()
-            pending_history = list(self._history.history)
-            pending_context_history = self._context.window_history.copy()
-
-        tasks = {
-            "tasks": {k: v.status.value for k, v in pending_tasks.items()},
-            "accomplished": {k: v.status.value for k, v in pending_accomplished.items()}
-        }
-        history = {
-            "history": [h.id for h in pending_history]
-        }
-        context = {
-            "current": self._context.current_window.to_dict(),
-            "history": list(pending_context_history.keys())
-        }
-        dump_content = {
-            "update": f"{dt:%x_%X}",
-            "description": "此文件为Agent的checkpoint",
-            "version": "0.1.0",
-            "data": {
-                "tasks": tasks,
-                "history": history,
-                "context": context
-            }
-        }
-        save_path = self._data_path / "checkpoint" / f"{dt:%y_%m_%d}"
-        save_path.mkdir(parents=True, exist_ok=True)
-        save_file = save_path / "checkpoint.json"
-        try:
-            checkpoint = atomic_save_json(dump_content, save_file, time_info=True)
-            if checkpoint is not None:
-                self._history.checkpoint.append((str(dt.timestamp()), checkpoint))
-
-        except Exception as E:
-            self._logger.error(f"Agent {self.name}[{self.display_uid}]保存CKPT出错: {E}")
-            self._logger.debug(traceback.format_exc())
-
-    def _save_websearch(self):
-        save_file = self._data_path / "websearch.json"
-        atomic_save_json(self._websearch.to_dict(), save_file)
-
-    def save_agent(self, *, save_context_history: bool = False):
-        dt = datetime.now()
-        self._save_task(dt)
-        self._save_schedule_task()
-        self._save_history(dt)
-        self._save_current_context(dt)
-        if save_context_history:
-            self._save_context_history(dt)
-
-        self._save_websearch()
-
-    async def save_agent_async(self, *, save_context_history: bool = False):
+    async def save_agent_async(self, *, save_context_history: bool = False) -> None:
         async with self._persistence_lock:
-            loop = asyncio.get_running_loop()
-            save = partial(self.save_agent, save_context_history=save_context_history)
+            snapshot = self._persistence_snapshot(save_context_history=save_context_history)
+            await self._run_store_write(self._save_snapshot, snapshot)
 
-            # noinspection PyTypeChecker
-            await loop.run_in_executor(AGENT_EXECUTOR, save)
+    async def _run_store_write(self, write: Callable, *args) -> None:
+        future = asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, write, *args)
+        await self._wait_for_persistence(future)
 
-    async def _save_checkpoint_async(self):
+    @staticmethod
+    async def _wait_for_persistence(future: asyncio.Future) -> None:
+        try:
+            await asyncio.shield(future)
+
+        except asyncio.CancelledError:
+            # 工作线程中的事务仍在执行，收尾后才能释放 Agent 保存锁。
+            completion = asyncio.gather(future, return_exceptions=True)
+            while not completion.done():
+                try:
+                    await asyncio.shield(completion)
+
+                except asyncio.CancelledError:
+                    continue
+
+            raise
+
+    async def _save_checkpoint_async(self) -> None:
         async with self._persistence_lock:
-            snapshot = {
-                "tasks": self._task_queue.tasks.copy(),
-                "accomplished": self._task_queue.accomplished_task.copy(),
-                "history": list(self._history.history),
-                "context_history": self._context.window_history.copy()
+            snapshot = self._persistence_snapshot(save_context_history=True)
+            try:
+                await self._run_store_write(self._store.save_checkpoint, snapshot, time.time())
+
+            except Exception as exc:
+                self._logger.error(f"{self._log_prefix()} 保存 checkpoint 失败: {exc}")
+                self._logger.debug(traceback.format_exc())
+
+    async def _load_state(self) -> None:
+        loop = asyncio.get_running_loop()
+        # noinspection PyTypeChecker
+        snapshot = await loop.run_in_executor(AGENT_EXECUTOR, self._store.load_state)
+        await self._apply_persistence_snapshot(snapshot)
+
+    async def _apply_persistence_snapshot(self, snapshot: AgentSnapshot) -> None:
+        await self._task_queue.from_dict(snapshot.tasks, self._functions)
+        self._history.history.clear()
+        self._history.history.extend(AgentHistory.from_dict(event) for event in snapshot.events)
+        if snapshot.context is not None:
+            self._context.current_window = Context.from_dict(snapshot.context, self._functions)
+
+        if snapshot.context_history is not None:
+            self._context.window_history = {
+                key: Context.from_dict(context, self._functions)
+                for key, context in snapshot.context_history.items()
             }
-            loop = asyncio.get_running_loop()
-            func = partial(self._save_checkpoint, snapshot=snapshot)
-
-            # noinspection PyTypeChecker
-            await loop.run_in_executor(AGENT_EXECUTOR, func)
-
-    async def _load_task(self):
-        task_path = self._history.task_file
-        if not task_path.is_file():
-            return
-
-        try:
-            with task_path.open('r', encoding="utf-8") as f:
-                load_content: dict = json.loads(f.read())
-
-        except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 读取任务列表出错: {E}")
-            self._logger.debug(traceback.format_exc())
-            return
-
-        else:
-            await self._task_queue.from_dict(load_content["data"]["tasks"], self._functions)
-            self._schedule_tasks.from_dict(load_content["data"]["scheduler"], self._functions)
-
-    # 已弃用
-    def _load_schedule_task(self):
-        try:
-            self._scheduler.load_task()
-
-        except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 读取定时任务出错: {E}")
-            self._logger.debug(traceback.format_exc())
-
-    def _load_history(self):
-        save_file = self._history.history_file
-        if not save_file.is_file():
-            return
-
-        try:
-            with save_file.open('r', encoding="utf-8") as f:
-                load_content: dict = json.loads(f.read())
-
-        except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 读取历史列表出错: {E}")
-            self._logger.debug(traceback.format_exc())
-            return
-
-        else:
-            data: list = load_content.get("data", [])
-            for his in data:
-                new_his = AgentHistory.from_dict(his)
-                self._history.history.append(new_his)
-
-    def _load_context(self):
-        current_path = self._history.current_context_file
-        history_path = self._history.context_history_file
-        context_path = self._history.context_file
-        has_current = current_path.is_file()
-        has_history = history_path.is_file()
-        if not (has_current or has_history or context_path.is_file()):
-            return
-
-        try:
-            legacy_context = None
-            if (not has_current or not has_history) and context_path.is_file():
-                with context_path.open('r', encoding="utf-8") as f:
-                    legacy_context = json.loads(f.read())["data"]
-
-            if has_current:
-                with current_path.open('r', encoding="utf-8") as f:
-                    current_context = json.loads(f.read())["data"]
-
-            elif legacy_context is not None:
-                current_context = legacy_context["current"]
-
-            else:
-                current_context = None
-
-            if current_context is not None:
-                self._context.current_window = Context.from_dict(current_context, self._functions)
-
-            if has_history:
-                with history_path.open('r', encoding="utf-8") as f:
-                    history_context = json.loads(f.read())["data"]
-
-            elif legacy_context is not None:
-                history_context = legacy_context["history"]
-
-            else:
-                history_context = None
-
-            if history_context is not None:
-                self._context.window_history = {
-                    key: Context.from_dict(context, self._functions)
-                    for key, context in history_context.items()
-                }
-
-        except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 读取上下文出错: {E}")
-            self._logger.debug(traceback.format_exc())
 
     def _load_prompt(self):
         ...
@@ -823,12 +648,13 @@ class BaseAgent:
 
         ops = self._basic_ops
         tools = [
-            ops.list_dir, ops.read_file, ops.write_file, ops.edit_file,
+            ops.list_dir, ops.rg, ops.read_file, ops.write_file, ops.edit_file,
             ops.delete_file, ops.move_file, ops.copy_file,
             ops.add_cache_file, ops.export_cache_file, ops.download_file, ops.read_image,
         ]
         manager = self._skills.OBJECT_TOOL
         skill.classes[ShellSession] = ObjectToolsMethods(ShellSession, {
+            "get_shell_type": ShellSession.get_shell_type,
             "write_stdin": ShellSession.write_stdin,
             "read_output": ShellSession.read_output,
             "close": ShellSession.close,
@@ -843,7 +669,24 @@ class BaseAgent:
             self.register_function(function, source=source / "tools", source_name=skill.name, display_name=name)
             skill.tools[name] = function
 
-    async def _load_websearch(self):
+    def _load_goal_skill(self) -> None:
+        source = BASE_SKILL_DIR / "goal"
+        skill = self._skills.skills.get(source.name)
+        if skill is None or skill.root != source:
+            return
+
+        for function in (
+            self._goals.create_goal,
+            self._goals.get_goal,
+            self._goals.list_goals,
+            self._goals.move_on,
+            self._goals.set_goal_status,
+        ):
+            name = function.__name__
+            self.register_function(function, source=source / "tools", source_name=skill.name, display_name=name)
+            skill.tools[name] = function
+
+    def _load_websearch(self):
         source = BASE_SKILL_DIR / "websearch"
         self.register_function(
             self._websearch.search,
@@ -869,78 +712,37 @@ class BaseAgent:
             source_name="websearch",
             display_name="RawCrawl"
         )
-        save_file = self._data_path / "websearch.json"
-        if not save_file.is_file():
-            return
 
-        try:
-            data = json.loads(save_file.read_text(encoding="utf-8"))
-
-        except json.JSONDecodeError:
-            return
-
-        else:
-            await self._websearch.load_dict(data)
-
-    def _load_checkpoint(self):
-        ckpt_dir = self._history.checkpoint_path
-        newest_dir = find_path_by_time_sequence(ckpt_dir, _date_dir_filter, "%y_%m_%d")
-        if not newest_dir:
-            return
-
-        newest_dir = newest_dir[0]
-        checkpoints = find_path_by_time_sequence(newest_dir, _checkpoint_filter, "%y%m%d_%H%M%S", 5)
-        if checkpoints:
-            for ckpt in checkpoints:
-                match = _checkpoint_filter.search(ckpt.name)
-                dt = datetime.strptime(match.group(1), "%y%m%d_%H%M%S")
-                self._history.checkpoint.append((str(dt.timestamp()), ckpt))
-
-    def _restore_last_checkpoint(self):
+    async def _restore_last_checkpoint(self) -> None:
         if not self._initiated:
             return
 
-        if not self._history.checkpoint:
-            return
-        ckpt = self._history.checkpoint[-1]
-        date = ckpt[0]
-        path = ckpt[1]
-        dt = datetime.fromtimestamp(float(date))
-        self._restore_checkpoint(path)
-        self._logger.info(f"{self._log_prefix()} 已回退到CKPT: {dt:%Y-%m-%d %H:%M:%S}")
+        loop = asyncio.get_running_loop()
+        # noinspection PyTypeChecker
+        checkpoint_id = await loop.run_in_executor(AGENT_EXECUTOR, self._store.latest_checkpoint)
+        if checkpoint_id is not None:
+            await self._restore_checkpoint(checkpoint_id)
 
-    def _restore_checkpoint(self, checkpoint: Path):
+    async def _restore_checkpoint(self, checkpoint_id: str) -> None:
         if not self._initiated:
             return
 
-        if not self._initiated:
-            return
+        async with self._persistence_lock:
+            loop = asyncio.get_running_loop()
+            snapshot = await loop.run_in_executor(
+                AGENT_EXECUTOR, self._store.load_checkpoint, checkpoint_id
+            )
+            if snapshot is None:
+                return
 
-        if not checkpoint.is_file():
-            return
-
-        try:
-            with checkpoint.open('r', encoding="utf-8") as f:
-                load_content: dict = json.loads(f.read())
-
-        except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 读取CKPT出错: {E}")
-            self._logger.debug(traceback.format_exc())
-            return
-
-        else:
-            tasks = load_content["data"].get("tasks", {})
-            context = load_content["data"].get("context", {})
-            history = load_content["data"].get("history", {})
-
-            # 恢复任务
-            self._task_queue.from_checkpoint(tasks)
-
-            # 恢复上下文
-            self._context.from_checkpoint(context, self._functions)
-
-            # 恢复历史
-            self._history.from_checkpoint(history)
+            # 恢复对象可能转换存档 dict，先提交原快照再重建运行时对象。
+            persist = partial(self._store.save_state, snapshot, replace_events=True)
+            await self._run_store_write(persist)
+            await self._apply_persistence_snapshot(snapshot)
+            self.control.replace_context(self._context.current_window)
+            self._last_call_ids.clear()
+            self._clear_lost_tool_call()
+            self._logger.info(f"{self._log_prefix()} 已回退到 checkpoint {checkpoint_id}")
 
     # =========================================================
     # IO相关，请求、处理响应、TOOLS、PROMPTS
@@ -1469,7 +1271,8 @@ class BaseAgent:
             dependents: set[AgentTask] = None,
             data: dict = None,
             callback: Literal["ALWAYS", "EXCEPTION", "NEVER", "CALL"] = "NEVER",
-            wait: bool = False
+            wait: bool = False,
+            goal_id: str | None = None,
     ) -> AgentTask | None:
         function = self._functions.get(function_name, None)
         if function is None:
@@ -1511,9 +1314,22 @@ class BaseAgent:
             is_wait=wait
         )
         await self.task_runner.adjust_worker()
-        await self._task_queue.add(new_task)
-        self._history.task_create(new_task.to_dict(), new_task.id)
+        if goal_id is not None:
+            async with self._persistence_lock:
+                dispatch = asyncio.create_task(self._queue_goal_task(goal_id, new_task))
+                await self._wait_for_persistence(dispatch)
+
+        else:
+            await self._task_queue.add(new_task)
+            self._history.task_create(new_task.to_dict(), new_task.id)
+
         return new_task
+
+    async def _queue_goal_task(self, goal_id: str, task: AgentTask) -> None:
+        payload = task.to_dict()
+        await self._run_store_write(self._store.bind_goal_task, goal_id, task.id, payload)
+        await self._task_queue.add(task)
+        self._history.task_create(payload, task.id)
 
     def _update_scheduled_tasks(self):
         jobs = self._scheduler.list_job()
@@ -1521,7 +1337,7 @@ class BaseAgent:
         if expired_jobs:
             for job_id in expired_jobs:
                 self._logger.warning(f"{self._log_prefix()} 定时任务已丢失: {job_id}")
-                self._scheduler.remove_job(job_id)
+                self._scheduler.discard_orphan_job(job_id)
 
     def add_schedule_task(
             self,
@@ -3225,7 +3041,8 @@ class BaseAgent:
             source_name: str,
             tool_name: str,
             arguments: dict = None,
-            callback: Literal["ALWAYS", "EXCEPTION", "NEVER"] = "NEVER"
+            callback: Literal["ALWAYS", "EXCEPTION", "NEVER"] = "NEVER",
+            goal_id: str | None = None,
     ) -> Any | str:
         """
         外部工具执行器，返回调用的外部工具的结果。
@@ -3235,6 +3052,7 @@ class BaseAgent:
         :param arguments: 输入参数。
         :param callback: 任务完成时是否执行一次LLM请求。 ALWAYS: 无论任务成功还是失败都请求;
         EXCEPTION: 仅在失败或异常时请求; NEVER: 任何情况都不请求。
+        :param goal_id: 可选，实际执行任务所属的 Goal。
         :return: 成功: 返回外部工具的结果/异常;
         tool不存在: 抛出"工具 <tool_name> 不存在"异常;
         source不存在: 抛出"工具源 <source_name> 异常"
@@ -3283,7 +3101,8 @@ class BaseAgent:
             name=name,
             call_id=call_id,
             callback=callback,  # type: ignore
-            wait=wait
+            wait=wait,
+            goal_id=goal_id,
         )
 
         # 修改call_id

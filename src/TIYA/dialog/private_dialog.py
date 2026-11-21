@@ -493,7 +493,7 @@ class PrivateCommandDialog(BaseDialog, PrivateDialogAttrs):
             cleaner = storage_cleanup.get_storage_cleanup_service()
             self._pending_cleanup = None
             plan = await cleaner.scan()
-            if plan.summary.total.files == 0:
+            if not (plan.summary.total.files or plan.summary.total.records):
                 await self.say("当前没有可清理的过期数据")
                 return
 
@@ -518,8 +518,14 @@ class PrivateCommandDialog(BaseDialog, PrivateDialogAttrs):
             summary.group_checkpoints.bytes
             + summary.private_checkpoints.bytes
         )
+        records = (
+            f"Agent SQLite checkpoint：{summary.total.records} 条\n"
+            if summary.total.records
+            else ""
+        )
         return (
             "发现可清理数据：\n"
+            f"{records}"
             f"Agent checkpoint：{checkpoint_files} 个，"
             f"{cls._format_storage_size(checkpoint_bytes)}\n"
             f"历史日志：{summary.logs.files} 个，"
@@ -534,10 +540,18 @@ class PrivateCommandDialog(BaseDialog, PrivateDialogAttrs):
             cls,
             result: storage_cleanup.CleanupResult,
     ) -> str:
+        records = ""
+        if result.deleted.total.records or result.skipped_records or result.failed_records:
+            records = (
+                f"\nAgent SQLite checkpoint：删除 {result.deleted.total.records} 条，"
+                f"跳过 {result.skipped_records} 条，失败 {result.failed_records} 条"
+            )
+
         return (
             f"清理完成：删除 {result.deleted.files} 个文件，"
             f"释放 {cls._format_storage_size(result.deleted.bytes)}\n"
             f"跳过 {result.skipped_files} 个，失败 {result.failed_files} 个"
+            f"{records}"
         )
 
     @staticmethod

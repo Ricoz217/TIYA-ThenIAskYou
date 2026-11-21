@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 import stat
 import threading
 import traceback
@@ -12,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
+
+from TIYA.agent.agent_store import AGENT_DATABASE_NAME, AgentStore, AgentStoreFormatError
 
 
 _USER_ID_PATTERN = re.compile(r"^\d+$")
@@ -55,6 +58,7 @@ class CleanupPolicy:
 class CleanupStats:
     files: int = 0
     bytes: int = 0
+    records: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +80,7 @@ class CleanupBreakdown:
                 + self.private_checkpoints.bytes
                 + self.logs.bytes
             ),
+            records=self.group_checkpoints.records + self.private_checkpoints.records,
         )
 
     @property
@@ -96,6 +101,13 @@ class _CleanupCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class _DatabaseCleanupCandidate:
+    path: Path
+    category: CleanupCategory
+    checkpoint_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class CleanupPlan:
     created_at: datetime
     checkpoint_cutoff: datetime
@@ -103,6 +115,7 @@ class CleanupPlan:
     summary: CleanupBreakdown
     _root_fingerprint: tuple[Path, Path, Path] = field(repr=False)
     _candidates: tuple[_CleanupCandidate, ...] = field(repr=False)
+    _database_candidates: tuple[_DatabaseCleanupCandidate, ...] = field(repr=False, default=())
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +123,8 @@ class CleanupResult:
     deleted: CleanupBreakdown
     skipped_files: int = 0
     failed_files: int = 0
+    skipped_records: int = 0
+    failed_records: int = 0
 
 
 class StorageCleanupService:
@@ -180,27 +195,84 @@ class StorageCleanupService:
         )
         log_cutoff = now - timedelta(days=self.policy.log_retention_days)
 
-        candidates = []
-        candidates.extend(self._scan_checkpoint_root(
-            self.groups_root,
-            CleanupCategory.GROUP_CHECKPOINT,
-            checkpoint_cutoff,
-        ))
-        candidates.extend(self._scan_checkpoint_root(
-            self.private_root,
-            CleanupCategory.PRIVATE_CHECKPOINT,
-            checkpoint_cutoff,
-        ))
-        candidates.extend(self._scan_logs(log_cutoff))
-        packed = tuple(candidates)
+        files = self._scan_logs(log_cutoff)
+        databases = []
+        records = dict.fromkeys(CleanupCategory, 0)
+        for category in (CleanupCategory.GROUP_CHECKPOINT, CleanupCategory.PRIVATE_CHECKPOINT):
+            root = self._root_for(category)
+            files.extend(self._scan_checkpoint_root(root, category, checkpoint_cutoff))
+            for candidate in self._scan_database_checkpoints(root, category, checkpoint_cutoff):
+                databases.append(candidate)
+                records[category] += len(candidate.checkpoint_ids)
+
+        packed = tuple(files)
         return CleanupPlan(
             created_at=now,
             checkpoint_cutoff=checkpoint_cutoff,
             log_cutoff=log_cutoff,
-            summary=self._breakdown(packed),
+            summary=self._breakdown(packed, records),
             _root_fingerprint=self._root_fingerprint,
             _candidates=packed,
+            _database_candidates=tuple(databases),
         )
+
+    def _database_store(self, path: Path, root: Path) -> AgentStore | None:
+        try:
+            if path.is_symlink() or path.parent.is_symlink():
+                return None
+
+            resolved = path.resolve(strict=True)
+            relative = resolved.relative_to(root)
+            if (
+                path != resolved
+                or len(relative.parts) != 2
+                or not _USER_ID_PATTERN.fullmatch(relative.parts[0])
+                or resolved.name != AGENT_DATABASE_NAME
+                or not resolved.is_file()
+            ):
+                return None
+
+        except (OSError, ValueError):
+            return None
+
+        return AgentStore(resolved.parent)
+
+    def _scan_database_checkpoints(
+            self,
+            root: Path,
+            category: CleanupCategory,
+            cutoff: datetime,
+    ) -> list[_DatabaseCleanupCandidate]:
+        """发现已存在的 Agent 数据库，包括当前未运行的 Agent。"""
+        if not root.is_dir() or root.is_symlink():
+            return []
+
+        candidates = []
+        for user_dir in self._safe_children(root):
+            if not _USER_ID_PATTERN.fullmatch(user_dir.name):
+                continue
+
+            path = user_dir / AGENT_DATABASE_NAME
+            store = self._database_store(path, root)
+            if store is None:
+                continue
+
+            try:
+                ids = store.scan_checkpoints(
+                    cutoff.timestamp(), self.policy.keep_latest_checkpoints
+                )
+
+            except AgentStoreFormatError:
+                continue
+
+            except sqlite3.Error as exc:
+                self._report_error(path, exc)
+                continue
+
+            if ids:
+                candidates.append(_DatabaseCleanupCandidate(path, category, ids))
+
+        return candidates
 
     def _scan_checkpoint_root(
             self,
@@ -354,11 +426,47 @@ class StorageCleanupService:
                 deleted_parents.add(candidate.path.parent)
 
         self._remove_empty_date_dirs(deleted_parents)
+        records, skipped_records, failed_records = self._execute_database_checkpoints(plan)
         return CleanupResult(
-            deleted=self._breakdown(tuple(deleted)),
+            deleted=self._breakdown(tuple(deleted), records),
             skipped_files=skipped,
             failed_files=failed,
+            skipped_records=skipped_records,
+            failed_records=failed_records,
         )
+
+    def _execute_database_checkpoints(
+            self, plan: CleanupPlan
+    ) -> tuple[dict[CleanupCategory, int], int, int]:
+        removed = dict.fromkeys(CleanupCategory, 0)
+        skipped = 0
+        failed = 0
+        for candidate in plan._database_candidates:
+            count = len(candidate.checkpoint_ids)
+            store = self._database_store(candidate.path, self._root_for(candidate.category))
+            if store is None:
+                skipped += count
+                continue
+
+            try:
+                deleted = store.delete_checkpoints(
+                    candidate.checkpoint_ids,
+                    plan.checkpoint_cutoff.timestamp(),
+                    self.policy.keep_latest_checkpoints,
+                )
+
+            except AgentStoreFormatError:
+                skipped += count
+
+            except sqlite3.Error as exc:
+                failed += count
+                self._report_error(candidate.path, exc)
+
+            else:
+                removed[candidate.category] += deleted
+                skipped += count - deleted
+
+        return removed, skipped, failed
 
     def _candidate(
             self,
@@ -480,7 +588,10 @@ class StorageCleanupService:
         return self.logs_root
 
     @staticmethod
-    def _breakdown(candidates: tuple[_CleanupCandidate, ...]) -> CleanupBreakdown:
+    def _breakdown(
+            candidates: tuple[_CleanupCandidate, ...],
+            records: dict[CleanupCategory, int],
+    ) -> CleanupBreakdown:
         counters = {
             category: [0, 0]
             for category in CleanupCategory
@@ -494,10 +605,12 @@ class StorageCleanupService:
             group_checkpoints=CleanupStats(
                 files=counters[CleanupCategory.GROUP_CHECKPOINT][0],
                 bytes=counters[CleanupCategory.GROUP_CHECKPOINT][1],
+                records=records[CleanupCategory.GROUP_CHECKPOINT],
             ),
             private_checkpoints=CleanupStats(
                 files=counters[CleanupCategory.PRIVATE_CHECKPOINT][0],
                 bytes=counters[CleanupCategory.PRIVATE_CHECKPOINT][1],
+                records=records[CleanupCategory.PRIVATE_CHECKPOINT],
             ),
             logs=CleanupStats(
                 files=counters[CleanupCategory.LOG][0],
@@ -528,7 +641,7 @@ def get_storage_cleanup_service() -> StorageCleanupService:
         def report_error(path: Path, exc: BaseException) -> None:
             from TIYA.logger import get_logger
 
-            get_logger().error(f"清理文件失败: path=[{path}], error=[{exc}]")
+            get_logger().error(f"清理存储失败: path=[{path}], error=[{exc}]")
 
         service = StorageCleanupService(
             groups_root=GROUPS_DIR,
@@ -577,6 +690,12 @@ async def run_auto_storage_cleanup(
             logger.debug(traceback.format_exc())
         else:
             deleted = result.deleted
+            if deleted.total.records or result.skipped_records or result.failed_records:
+                logger.info(
+                    f"自动清理 Agent checkpoint：删除 {deleted.total.records} 条，"
+                    f"跳过 {result.skipped_records} 条，失败 {result.failed_records} 条"
+                )
+
             if deleted.files or result.skipped_files or result.failed_files:
                 logger.info(
                     f"自动存储清理完成：删除 {deleted.files} 个文件，"
@@ -584,7 +703,7 @@ async def run_auto_storage_cleanup(
                     f"跳过 {result.skipped_files} 个，"
                     f"失败 {result.failed_files} 个"
                 )
-            else:
+            elif not (deleted.total.records or result.skipped_records or result.failed_records):
                 logger.debug("自动存储清理完成：没有可清理的过期数据")
 
         await sleep(interval)

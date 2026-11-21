@@ -22,6 +22,7 @@ from PIL import Image, ImageOps
 from TIYA.file_cache import add_file, add_file_async, get_file_path
 from TIYA.llm.model import ImagePrompt, Prompts, TextPrompt
 from TIYA.utils import resize_image_to_base64
+from .search import RgResult, run_rg
 from .shell import EventSink, ShellMode, ShellSession, _DockerSandbox
 from .workspace import Workspace
 
@@ -346,6 +347,16 @@ class BasicOps:
             "entries": result,
             "truncated": len(entries) > limit,
         }
+
+    async def rg(self, args: list[str], path: str = ".") -> RgResult:
+        """
+        用 ripgrep 递归查找工作区文件名或文本内容。
+        :param args: rg 参数列表。例如 ["--files", "-g", "*.png"] 或 ["-nF", "关键词"]。
+            支持常用的匹配、glob、文件类型、上下文和搜索深度选项。搜索路径填 path。
+        :param path: 工作区内的文件或目录路径，默认为工作区根目录。
+        :return: stdout、stderr、exit_code、truncated。未截断时，退出码 1 表示没有匹配。
+        """
+        return await run_rg(self._workspace, args, path)
 
     def read_file(self, path: str, start_line: int = 1, max_lines: int = 100) -> FileRead:
         """

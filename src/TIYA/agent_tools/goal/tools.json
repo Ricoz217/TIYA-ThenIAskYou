@@ -1,0 +1,24 @@
+{
+  "tools_setting": {
+    "create_goal": {
+      "wait": true,
+      "callback": "CALL"
+    },
+    "get_goal": {
+      "wait": true,
+      "callback": "CALL"
+    },
+    "list_goals": {
+      "wait": true,
+      "callback": "CALL"
+    },
+    "move_on": {
+      "wait": true,
+      "callback": "CALL"
+    },
+    "set_goal_status": {
+      "wait": true,
+      "callback": "CALL"
+    }
+  }
+}
