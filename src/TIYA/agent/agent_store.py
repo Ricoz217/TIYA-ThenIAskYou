@@ -24,7 +24,7 @@ from TIYA.agent.agent_goal import (
 
 AGENT_DATABASE_NAME = "agent.sqlite3"
 _APPLICATION_ID = 0x54494147
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS agent_events (
@@ -73,7 +73,8 @@ _GOAL_SCHEMA = (
         id TEXT NOT NULL UNIQUE,
         target TEXT NOT NULL,
         status TEXT NOT NULL,
-        steps TEXT NOT NULL
+        steps TEXT NOT NULL,
+        result TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS goal_tasks (
         sequence INTEGER PRIMARY KEY,
@@ -165,11 +166,15 @@ class AgentStore:
 
                     connection.execute(f"PRAGMA application_id={_APPLICATION_ID}")
 
-                elif application_id != _APPLICATION_ID or version != 1:
+                elif application_id != _APPLICATION_ID or not 1 <= version < _SCHEMA_VERSION:
                     return
 
-                for statement in _GOAL_SCHEMA:
-                    connection.execute(statement)
+                if version == 2:
+                    connection.execute("ALTER TABLE goals ADD COLUMN result TEXT")
+
+                else:
+                    for statement in _GOAL_SCHEMA:
+                        connection.execute(statement)
 
                 connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
@@ -323,19 +328,34 @@ class AgentStore:
     def insert_goal(self, goal: Goal) -> None:
         with self._connection() as connection, connection:
             connection.execute(
-                "INSERT INTO goals(id, target, status, steps) VALUES (?, ?, ?, ?)",
-                (goal.id, goal.target, goal.status, _encode([asdict(step) for step in goal.steps])),
+                "INSERT INTO goals(id, target, status, steps, result) VALUES (?, ?, ?, ?, ?)",
+                (goal.id, goal.target, goal.status, _encode([asdict(step) for step in goal.steps]), goal.result),
             )
 
-    def list_goals(self) -> list[GoalSummary]:
+    def list_goals(
+            self,
+            tail: int | None = None,
+            *,
+            active_only: bool = False,
+    ) -> list[GoalSummary]:
+        """从匹配状态的目标中取最后 tail 条，按创建顺序返回。None 读取全部。"""
+        if tail is not None and tail < 0:
+            raise ValueError("tail 不能小于 0")
+
+        limit = -1 if tail is None else min(tail, 2**63 - 1)
+        where = "WHERE status IN (?, ?) " if active_only else ""
+        params = (GoalStatus.ACTIVE, GoalStatus.WAITING, limit) if active_only else (limit,)
         with self._connection() as connection:
-            return [
-                GoalSummary(id=goal_id, target=target, status=GoalStatus(status), working_on=working_on)
-                for goal_id, target, status, working_on in connection.execute(
-                    "SELECT id, target, status, json_extract(steps, '$[#-1].working_on') "
-                    "FROM goals ORDER BY sequence"
-                )
-            ]
+            rows = connection.execute(
+                "SELECT id, target, status, json_extract(steps, '$[#-1].working_on') "
+                f"FROM goals {where}ORDER BY sequence DESC LIMIT ?",
+                params,
+            ).fetchall()
+
+        return [
+            GoalSummary(id=goal_id, target=target, status=GoalStatus(status), working_on=working_on)
+            for goal_id, target, status, working_on in reversed(rows)
+        ]
 
     def get_goal(self, goal_id: str) -> Goal:
         with self._connection() as connection, connection:
@@ -345,17 +365,18 @@ class AgentStore:
     @staticmethod
     def _read_goal(connection: sqlite3.Connection, goal_id: str) -> Goal:
         row = connection.execute(
-            "SELECT target, status, steps FROM goals WHERE id=?", (goal_id,)
+            "SELECT target, status, steps, result FROM goals WHERE id=?", (goal_id,)
         ).fetchone()
         if row is None:
             raise GoalNotFoundError(f"Goal [{goal_id}] 不存在")
 
-        target, status, encoded_steps = row
+        target, status, encoded_steps, result = row
         return Goal(
             id=goal_id,
             target=target,
             status=GoalStatus(status),
             steps=[GoalStep(**step) for step in json.loads(encoded_steps)],
+            result=result,
             tasks=[
                 GoalTaskLink(task_id=task_id, step_id=step_id)
                 for task_id, step_id in connection.execute(
@@ -372,8 +393,8 @@ class AgentStore:
             goal = self._read_goal(connection, goal_id)
             update(goal)
             connection.execute(
-                "UPDATE goals SET status=?, steps=? WHERE id=?",
-                (goal.status, _encode([asdict(step) for step in goal.steps]), goal.id),
+                "UPDATE goals SET status=?, steps=?, result=? WHERE id=?",
+                (goal.status, _encode([asdict(step) for step in goal.steps]), goal.result, goal.id),
             )
             return goal
 

@@ -2755,18 +2755,31 @@ class BaseAgent:
         self._scheduler.remove_job(task_id)
         return f"定时任务[{task_id}]已取消"
 
-    def list_tasks_status(self, list_all: bool = False) -> dict:
+    def list_tasks_status(self, list_all: bool = False, tail: int = 10) -> dict:
         """
-        列出当前任务的状态。 默认只列出正在运行的任务、定时任务、新完成的任务(从未在context里出现过)。
-        :param list_all: 若为True，则列出所有任务。由于任务列表很长消耗token较多，因此一般为False就好。
-        :return: 成功: 一个嵌套字典{"schedule": [], "running": [], "accomplished": []};
-        无任务: 空字典
+        查询当前的定时、运行中和已完成任务。
+        :param list_all: 为 True 时从所有已完成任务中取，否则仅从尚未通过此工具返回的已完成任务中取。
+        :param tail: 每个分类按当前顺序取最后 N 条，默认 10，传 0 返回空列表。
+        :return: 包含 schedule、running、accomplished 三个列表的字典。
         """
-        result = self.get_tasks_list()
+        if tail < 0:
+            raise ValueError("tail 不能小于 0")
 
+        if tail == 0:
+            return {"schedule": [], "running": [], "accomplished": []}
+
+        result = self.get_tasks_list()
         if not list_all:
-            result["accomplished"] = [t for t in result["accomplished"] if t["task_id"] in self._task_queue.show_tasks]
-            self._task_queue.show_tasks.clear()
+            unread = self._task_queue.show_tasks
+            result["accomplished"] = [
+                task for task in result["accomplished"] if task["task_id"] in unread
+            ]
+
+        result = {category: tasks[-tail:] for category, tasks in result.items()}
+        if not list_all:
+            self._task_queue.show_tasks.difference_update(
+                task["task_id"] for task in result["accomplished"]
+            )
 
         return result
 

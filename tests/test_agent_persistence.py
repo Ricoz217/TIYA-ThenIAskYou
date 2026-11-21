@@ -381,3 +381,32 @@ def test_task_queue_serialization_copies_accomplished_tasks_before_iteration() -
         mutation.join(timeout=1)
 
     assert set(snapshot["accomplished"]) == {"first", "second"}
+
+
+def test_list_tasks_status_limits_each_category_and_keeps_unread_entries(tmp_path) -> None:
+    agent = _bare_agent(tmp_path)
+
+    def tasks() -> dict:
+        return {
+            category: [{"task_id": f"{category}-{index}"} for index in range(12)]
+            for category in ("schedule", "running", "accomplished")
+        }
+
+    agent.get_tasks_list = tasks
+    agent._task_queue.show_tasks.update(task["task_id"] for task in tasks()["accomplished"])
+
+    first = agent.list_tasks_status()
+    assert first == {category: entries[-10:] for category, entries in tasks().items()}
+    assert agent._task_queue.show_tasks == {"accomplished-0", "accomplished-1"}
+
+    assert agent.list_tasks_status(tail=0) == {"schedule": [], "running": [], "accomplished": []}
+    with pytest.raises(ValueError, match="tail"):
+        agent.list_tasks_status(tail=-1)
+
+    second = agent.list_tasks_status(tail=1)
+    assert second["accomplished"] == [{"task_id": "accomplished-1"}]
+    assert agent._task_queue.show_tasks == {"accomplished-0"}
+
+    all_statuses = agent.list_tasks_status(list_all=True, tail=1)
+    assert all_statuses["accomplished"] == [{"task_id": "accomplished-11"}]
+    assert agent._task_queue.show_tasks == {"accomplished-0"}

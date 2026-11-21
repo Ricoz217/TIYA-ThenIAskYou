@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import partial
 from typing import Literal, TYPE_CHECKING, TypedDict
 from uuid import uuid4
 
@@ -69,6 +70,7 @@ class Goal:
     status: GoalStatus = GoalStatus.ACTIVE
     steps: list[GoalStep] = field(default_factory=list)
     tasks: list[GoalTaskLink] = field(default_factory=list)
+    result: str | None = None
 
     @classmethod
     def create(cls, target: str, working_on: str | None = None) -> Goal:
@@ -90,7 +92,9 @@ class Goal:
 
     def set_status(self, status: GoalStatus, result: str | None = None) -> None:
         if status in CLOSED_GOAL_STATUSES:
-            self._finish_last_step(result)
+            self._finish_last_step(None)
+            if result is not None:
+                self.result = result
 
         elif result is not None:
             raise ValueError("只有结束目标时可以填写最后一步的结果")
@@ -112,12 +116,8 @@ class GoalNotFoundError(ValueError):
 class _GoalStepResult(TypedDict):
     id: str
     working_on: str
+    tasks: list[str]
     result: str | None
-
-
-class _GoalTaskResult(TypedDict):
-    task_id: str
-    step_id: str | None
 
 
 class GoalSummaryResult(TypedDict):
@@ -127,25 +127,61 @@ class GoalSummaryResult(TypedDict):
     working_on: str | None
 
 
-class GoalResult(GoalSummaryResult):
+class _GoalOverviewResult(TypedDict):
+    goals: list[GoalSummaryResult]
+    message: str
+
+
+class _GoalMoveOnResult(TypedDict):
+    prev_step: _GoalStepResult | None
+    new_step: _GoalStepResult
+
+
+class _GoalInfoResult(TypedDict):
+    goal_id: str
+    target: str
+    status: GoalStatus
+    working_on: str | None
+    result: str | None
     steps: list[_GoalStepResult]
-    tasks: list[_GoalTaskResult]
 
 
-def _to_tool_result(goal: Goal) -> GoalResult:
+def _task_ids_by_step(goal: Goal) -> dict[str, list[str]]:
+    task_ids: dict[str, list[str]] = {}
+    for task in goal.tasks:
+        if task.step_id is not None:
+            task_ids.setdefault(task.step_id, []).append(task.task_id)
+
+    return task_ids
+
+
+def _to_step_result(step: GoalStep, task_ids: dict[str, list[str]]) -> _GoalStepResult:
+    return {
+        "id": step.id,
+        "working_on": step.working_on,
+        "tasks": task_ids.get(step.id, []),
+        "result": step.result,
+    }
+
+
+def _to_goal_summary(goal: GoalSummary) -> GoalSummaryResult:
     return {
         "id": goal.id,
         "target": goal.target,
         "status": goal.status,
         "working_on": goal.working_on,
-        "steps": [
-            {"id": step.id, "working_on": step.working_on, "result": step.result}
-            for step in goal.steps
-        ],
-        "tasks": [
-            {"task_id": task.task_id, "step_id": task.step_id}
-            for task in goal.tasks
-        ],
+    }
+
+
+def _to_goal_info(goal: Goal) -> _GoalInfoResult:
+    task_ids = _task_ids_by_step(goal)
+    return {
+        "goal_id": goal.id,
+        "target": goal.target,
+        "status": goal.status,
+        "working_on": goal.working_on,
+        "result": goal.result,
+        "steps": [_to_step_result(step, task_ids) for step in goal.steps],
     }
 
 
@@ -155,64 +191,93 @@ class AgentGoalManager:
     def __init__(self, store: AgentStore):
         self._store = store
 
-    # 返回值错误，LLM 不关心这个
-    async def create_goal(self, target: str, working_on: str | None = None) -> GoalResult:
-        """创建持续追踪的目标。
-        :param target: 一句话描述要达成的目标。
-        :param working_on: 可选，已经开始的第一步。
+    async def create_goal(self, target: str, working_on: str | None = None) -> str:
+        """
+        创建一个目标，返回可持久跟踪的 goal_id。
+        :param target: 一句话描述要做什么/达成什么目标。
+        :param working_on: 可选，当前的第一个步骤，不传入则为空步骤。
+        :return: goal_id。
         """
         goal = Goal.create(target, working_on)
         await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, self._store.insert_goal, goal)
-        return _to_tool_result(goal)
+        return goal.id
 
-    async def list_goals(self) -> list[GoalSummaryResult]:
-        """列出目标 ID、目标描述、整体状态和当前步骤摘要。"""
-        # noinspection PyTypeChecker
-        summaries = await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, self._store.list_goals)
-        return [
-            {"id": goal.id, "target": goal.target, "status": goal.status, "working_on": goal.working_on}
-            for goal in summaries
-        ]
+    async def list_goals(
+            self,
+            tail: int = 10,
+    ) -> _GoalOverviewResult:
+        """
+        列出当前所有目标。
+        :param tail: 列出最新的多少个目标，默认10个。
+        :return: 操作结果字典。
+        """
+        # tail=0 时读一条以区分空库和主动请求空列表。
+        stored_tail = 1 if tail == 0 else tail
+        summaries = await asyncio.get_running_loop().run_in_executor(
+            AGENT_EXECUTOR, self._store.list_goals, stored_tail
+        )
+        goals = [_to_goal_summary(goal) for goal in summaries] if tail else []
+        return {
+            "goals": goals,
+            "message": f"返回 {len(goals)} 个目标" if summaries else "当前还没有目标",
+        }
 
-    async def get_goal(self, goal_id: str) -> GoalResult:
-        """查看目标的步骤与关联的执行任务。
-        :param goal_id: 同一个 Agent 内的目标 ID。
+    async def list_active_goals(self) -> list[GoalSummaryResult]:
+        """供 Agent 读取全部 ACTIVE 和 WAITING 目标的摘要，按创建顺序返回。"""
+        query = partial(self._store.list_goals, active_only=True)
+        summaries = await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, query)
+        return [_to_goal_summary(goal) for goal in summaries]
+
+    async def get_goal(self, goal_id: str) -> _GoalInfoResult:
+        """
+        获取指定目标的详细信息。
+        :param goal_id: 目标id。
+        :return: 成功: 操作结果字典; 失败: 抛出异常。
         """
         goal = await asyncio.get_running_loop().run_in_executor(
             AGENT_EXECUTOR, self._store.get_goal, goal_id
         )
-        return _to_tool_result(goal)
+        return _to_goal_info(goal)
 
     async def move_on(
             self,
             goal_id: str,
             working_on: str,
             result: str | None = None,
-    ) -> GoalResult:
-        """收尾上一步并开启新一步。已结束目标会重新进入 ACTIVE。
-        :param goal_id: 要推进的目标 ID。
-        :param working_on: 新步骤的内容。
-        :param result: 上一步的结果摘要。开启第一步或续接已收尾步骤时可省略。
+    ) -> _GoalMoveOnResult:
+        """
+        推进指定目标进下一个步骤。
+        :param goal_id: 目标id。
+        :param working_on: 一句话描述下一个步骤要做的事情。
+        :param result: 可选，一句描述当前步骤的结果，尽量填。
+        :return: 操作结果字典
         """
         step = GoalStep.create(working_on)
-        return await self._update_goal(goal_id, lambda goal: goal.move_on(step, result))
+        goal = await self._update_goal(goal_id, lambda goal: goal.move_on(step, result))
+        task_ids = _task_ids_by_step(goal)
+        return {
+            "prev_step": _to_step_result(goal.steps[-2], task_ids) if len(goal.steps) > 1 else None,
+            "new_step": _to_step_result(goal.steps[-1], task_ids),
+        }
 
     async def set_goal_status(
             self,
             goal_id: str,
             status: GoalStatusInput,
             result: str | None = None,
-    ) -> GoalResult:
-        """修改整个目标的状态。可把已完成或失败的目标重开为 ACTIVE。
-        :param goal_id: 要修改的目标 ID。
-        :param status: 整个目标的新状态。
-        :param result: 在 DONE、FAIL 或 CANCELED 时填写最后一步的结果摘要。
+    ) -> _GoalInfoResult:
+        """
+        设置目标状态。已完成的目标也可设置，并重新启用。
+        :param goal_id: 目标id。
+        :param status: 新的目标状态，当设置为 `DONE/FAIL/CANCELED` 目标会退出活跃状态。
+        :param result: 可选，一句话描述目标的整体结果，可只在目标完成/失败/取消时填写。
+        :return: 操作结果字典
         """
         next_status = GoalStatus(status)
-        return await self._update_goal(goal_id, lambda goal: goal.set_status(next_status, result))
+        goal = await self._update_goal(goal_id, lambda goal: goal.set_status(next_status, result))
+        return _to_goal_info(goal)
 
-    async def _update_goal(self, goal_id: str, update: Callable[[Goal], None]) -> GoalResult:
-        goal = await asyncio.get_running_loop().run_in_executor(
+    async def _update_goal(self, goal_id: str, update: Callable[[Goal], None]) -> Goal:
+        return await asyncio.get_running_loop().run_in_executor(
             AGENT_EXECUTOR, self._store.update_goal, goal_id, update
         )
-        return _to_tool_result(goal)
