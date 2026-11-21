@@ -842,19 +842,6 @@ class PrivateChatAgent(BaseAgent):
                 display_name=display_name,
             )
 
-        private_setting = self._skills.tools_default_setting.setdefault("private_chat", {})
-        private_setting["get_single_message"] = {"wait": True, "callback": "CALL"}
-        private_setting["get_time_interval_messages"] = {"wait": True, "callback": "CALL"}
-        private_setting["get_image_detail"] = {"wait": False, "callback": "ALWAYS"}
-        private_setting["get_news_by_date"] = {"wait": True, "callback": "CALL"}
-        private_setting["fetch_news"] = {"wait": False, "callback": "ALWAYS"}
-        private_setting["add_memory"] = {"wait": False, "callback": "EXCEPTION"}
-        private_setting["query_memory"] = {"wait": False, "callback": "ALWAYS"}
-        private_setting["get_persona"] = {"wait": False, "callback": "ALWAYS"}
-        private_setting["set_alias"] = {"wait": False, "callback": "EXCEPTION"}
-        private_setting["get_fav_list"] = {"wait": True, "callback": "CALL"}
-        private_setting["add_private_fav"] = {"wait": False, "callback": "EXCEPTION"}
-
     async def run_in_queue(
         self,
         reason: PrivatePostReason,

@@ -48,7 +48,7 @@ class DownloadError(RuntimeError):
     ...
 
 
-class ToolsSetting(TypedDict):
+class ToolsSetting(TypedDict, total=False):
     wait: bool
     callback: Literal["ALWAYS", "EXCEPTION", "NEVER", "CALL"]
 
@@ -140,7 +140,7 @@ class SkillManager:
             agent_level: str,
             register_helper: Callable,
             uninstall_helper: Callable,
-            image_helper: Callable
+            image_helper: Callable | None = None,
     ):
         # 对象属性
         self.skills_dir = data_path / "skill"
@@ -160,31 +160,7 @@ class SkillManager:
 
         # 数据结构
         self.skills: dict[str, SKILL] = {}  # {skill_name: SKILL}
-        self.tools_setting: dict[str, dict[str, ToolsSetting]] = {}
-        self.tools_default_setting: dict[str, dict] = {
-            "skill_installer": {
-                "install_skill": {"wait": True, "callback": "CALL"},
-                "load_skill": {"wait": True, "callback": "CALL"},
-                "list_skills": {"wait": True, "callback": "CALL"},
-                "uninstall_skill": {"wait": True, "callback": "CALL"},
-                "get_skill_content": {"wait": True, "callback": "CALL"},
-                "get_content": {"wait": True, "callback": "CALL"},
-                "set_content": {"wait": True, "callback": "CALL"},
-                "remove_path": {"wait": True, "callback": "EXCEPTION"},
-                "list_dir": {"wait": True, "callback": "CALL"},
-                "load_tools_from_python_file": {"wait": True, "callback": "CALL"},
-                "execute_script": {"wait": False, "callback": "CALL"},
-                "is_skill": {"wait": True, "callback": "CALL"},
-                "download_file": {"wait": False, "callback": "ALWAYS"},
-                "get_hash_name": {"wait": True, "callback": "CALL"},
-            },
-            "websearch": {
-                "search": {"wait": False, "callback": "ALWAYS"},
-                "url_map": {"wait": False, "callback": "ALWAYS"},
-                "extract": {"wait": False, "callback": "ALWAYS"},
-                "raw_crawl": {"wait": False, "callback": "ALWAYS"}
-            }
-        }
+        self.tools_default_setting: dict[str, dict[str, ToolsSetting]] = {}
 
     """
     主要操作接口
@@ -209,7 +185,7 @@ class SkillManager:
 
         target = (self.skills_dir / source.name).resolve()
         if source != target:
-            if source.parent == BASE_SKILL_DIR:
+            if source.is_relative_to(BASE_SKILL_DIR):
                 target = source
 
             else:
@@ -251,13 +227,14 @@ class SkillManager:
             return self.list_skills()
 
         skill: SKILL = self.skills[skill_name]
-        if skill.root.parent == BASE_SKILL_DIR:
+        if skill.root.resolve().is_relative_to(BASE_SKILL_DIR):
             raise PermissionError(f"Base skill <{skill_name}> can't uninstall")
 
         disable_folder = self.skills_dir / ".disable"
         disable_folder.mkdir(exist_ok=True, parents=True)
         new_path = disable_folder / skill.root.name
         self.skills.pop(skill_name, None)
+        self.tools_default_setting.pop(skill_name, None)
         self._uninstall_helper(skill_name)
         shutil.move(skill.root, new_path)
         return self.list_skills()
@@ -343,7 +320,7 @@ class SkillManager:
         """
         读取指定文本文件内容，也支持读取图像文件并上传。
         :param path: 文件路径。
-        :param image_mode: 是否读取图像文件，若True，则后续参数无效，同时返回一个读取提示，并在下轮对话消息中上传图片
+        :param image_mode: 旧版图片模式，需要上传回调。Agent 读取图片请使用 basic_ops.read_image。
         :param encoding: 文件编码方式，默认utf-8。
         :param start_line: 从n行开始读取，若为0则从头开始;  支持负数，-1表示从倒数第一行开始。
         :param end_line: 读取到第n行，若为0则读取到尾;  支持负数，-1表示读到倒数第一行。
@@ -358,6 +335,9 @@ class SkillManager:
 
         decorate_path = self._decorate_path(file_path)
         if image_mode:
+            if self._image_helper is None:
+                raise NotImplementedError("读取图片请使用 basic_ops.read_image")
+
             # 只是通过报错来判断是否图片
             try:
                 with Image.open(file_path):
@@ -802,6 +782,9 @@ class SkillManager:
 
     def _install_exist_skills(self):
         for path in BASE_SKILL_DIR.iterdir():
+            if not path.is_dir():
+                continue
+
             try:
                 self.install_skill(str(path))
 
@@ -900,6 +883,16 @@ class SkillManager:
         if not isinstance(tools_setting, dict):
             raise TypeError("tools.json 字段 [tools_setting] 必须是对象")
 
+        for name, setting in tools_setting.items():
+            if not isinstance(setting, dict):
+                raise TypeError(f"tools.json 字段 [tools_setting.{name}] 必须是对象")
+
+            if "wait" in setting and not isinstance(setting["wait"], bool):
+                raise TypeError(f"tools.json 字段 [tools_setting.{name}.wait] 必须是布尔值")
+
+            if "callback" in setting and setting["callback"] not in ("ALWAYS", "EXCEPTION", "NEVER", "CALL"):
+                raise ValueError(f"tools.json 字段 [tools_setting.{name}.callback] 的值无效")
+
         objects = content.get("objects", {})
         if not isinstance(objects, dict) or not all(
                 isinstance(alias, str) and isinstance(target, str)
@@ -923,11 +916,23 @@ class SkillManager:
             blacklist=_read_rules("blacklist"),
         )
 
-    def _load_skill_addition_tools(self, skill: SKILL) -> None:
+    def apply_object_tool_settings(self, skill: SKILL, class_names: dict[type, str] | None = None) -> None:
+        """将 tools.json 中的类方法配置应用到已注册的对象方法目录。"""
+        settings = self.tools_default_setting.get(skill.name, {})
+        class_names = class_names or {}
+        for hook_class, directory in skill.classes.items():
+            class_name = class_names.get(hook_class, hook_class.__name__)
+            directory.settings = {
+                method_name: settings.get(f"{class_name}.{method_name}", {})
+                for method_name in directory.methods
+            }
+
+    def _load_skill_addition_tools(self, skill: SKILL, config: SkillToolsConfig | None = None) -> None:
         """加载 Skill 附带的 tools 包，并将允许的顶层工具注册为外部工具。"""
-        config_file = skill.root / "tools.json"
         tools_dir = skill.root / "tools"
-        config = self._read_skill_tools_config(config_file)
+        if config is None:
+            config = self._read_skill_tools_config(skill.root / "tools.json")
+
         if config.agent_levels and self.agent_level not in config.agent_levels:
             return
 
@@ -981,14 +986,8 @@ class SkillManager:
             configured_classes=set(configured_classes.values()),
         )
         skill.classes = filtered_result.object_methods
-        for hook_class, directory in skill.classes.items():
-            class_name = class_names.get(hook_class, hook_class.__name__)
-            directory.settings = {
-                method_name: config.tools_setting.get(
-                    f"{class_name}.{method_name}", {},
-                )
-                for method_name in directory.methods
-            }
+        self.tools_default_setting[skill.name] = config.tools_setting
+        self.apply_object_tool_settings(skill, class_names)
 
         tools = filtered_result.ordinary_tools.copy()
         skill_classes = set(skill.classes)
@@ -1435,16 +1434,24 @@ class SkillManager:
         return issues
 
     def _register_skill(self, data: SkillMetadata, source: Path) -> SKILL:
-        version = str(data.metadata.get("version", "")).strip()
+        metadata = data.metadata.get("metadata")
+        metadata_version = metadata.get("version", "") if isinstance(metadata, dict) else ""
+        version = str(data.metadata.get("version", metadata_version)).strip()
         new_skill = SKILL(data.name, data.description, source, version, data.metadata.copy())
         content_tree = parse_markdown_to_nested_dict(data.body)
         title_tree = self._get_title_tree(content_tree)
         new_skill.md_content = {data.name: content_tree}
         new_skill.md_title_tree = {data.name: title_tree}
 
+        bundled = source.is_relative_to(BASE_SKILL_DIR)
+        has_addition_tools = not bundled and self._check_skill_addition_tools(new_skill)
+        config = self._read_skill_tools_config(source / "tools.json") if bundled or has_addition_tools else None
         self.skills[new_skill.name] = new_skill
-        if self._check_skill_addition_tools(new_skill):
-            self._load_skill_addition_tools(new_skill)
+        if config is not None:
+            if bundled:
+                self.tools_default_setting[new_skill.name] = config.tools_setting
+            else:
+                self._load_skill_addition_tools(new_skill, config)
 
         return new_skill
 

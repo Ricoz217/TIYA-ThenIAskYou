@@ -64,7 +64,7 @@ def test_v2_global_mapping_migrates_to_parent_scoped_tree(tmp_path: Path) -> Non
     assert not engine.storage.state_file.exists()
     assert not engine.storage.bucket_tree_file.exists()
     assert not engine.storage.meta_file.exists()
-    assert not engine.storage.cache_file.exists()
+    assert not engine.storage.add_cache_file.exists()
     engine.shutdown(wait=True)
 
 

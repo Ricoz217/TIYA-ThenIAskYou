@@ -37,7 +37,7 @@ from TIYA.time_id import next_time_id
 from TIYA.image_to_text import image2text
 from TIYA.model.character import get_character
 from TIYA.model.message import MessageManager, BaseMsg, GroupMsg
-from TIYA.config import PROMPTS_DIR, BASE_SKILL_DIR, SETTING_CFG, get_bot_uid, get_bot_name
+from TIYA.config import PROMPTS_DIR, BASE_SKILL_DIR, CONFIG_OBSERVER, GROUPS_CFG, SETTING_CFG, get_bot_uid, get_bot_name
 from TIYA.logger import get_logger, Logger, BlockHandle
 from TIYA.utils import timestamp2text
 from .agent import BaseAgent
@@ -887,6 +887,15 @@ class GroupChatAgent(BaseAgent):
         # 初始化
         self.functions_default_setting["speak"] = {"wait": False, "callback": "EXCEPTION"}
         self.functions_default_setting["_speaker_to_llm_callback"] = {"wait": True, "callback": "NEVER"}
+        self.update_config()
+        CONFIG_OBSERVER.register(self)
+
+    def update_config(self) -> None:
+        settings = GROUPS_CFG.get("Groups", {}).get(str(self.display_uid), {})
+        if settings.get("terminal_enabled") is not True:
+            self._basic_ops.terminal_mode = "disable"
+        else:
+            self._basic_ops.terminal_mode = "host" if settings.get("terminal_sandbox") is False else "docker"
 
     # =========================================================
     # Agent 入口
@@ -1020,25 +1029,6 @@ class GroupChatAgent(BaseAgent):
             source_name="group_chat",
             display_name="来点色图"
         )
-
-        group_chat_setting = self._skills.tools_default_setting.setdefault("group_chat", {})
-        group_chat_setting["get_single_message"] = {"wait": True, "callback": "CALL"}
-        group_chat_setting["get_time_interval_messages"] = {"wait": True, "callback": "CALL"}
-        group_chat_setting["get_image_detail"] = {"wait": False, "callback": "ALWAYS"}
-        group_chat_setting["mute"] = {"wait": True, "callback": "NEVER"}
-        group_chat_setting["unmute"] = {"wait": True, "callback": "NEVER"}
-        group_chat_setting["get_news_by_date"] = {"wait": True, "callback": "CALL"}
-        group_chat_setting["fetch_news"] = {"wait": False, "callback": "ALWAYS"}
-        group_chat_setting["add_memory"] = {"wait": False, "callback": "EXCEPTION"}
-        group_chat_setting["get_memory"] = {"wait": False, "callback": "ALWAYS"}
-        group_chat_setting["search_memory"] = {"wait": False, "callback": "ALWAYS"}
-        group_chat_setting["get_group_persona"] = {"wait": False, "callback": "ALWAYS"}
-        group_chat_setting["get_member_persona"] = {"wait": False, "callback": "ALWAYS"}
-        group_chat_setting["set_alias"] = {"wait": False, "callback": "EXCEPTION"}
-        group_chat_setting["upload_file"] = {"wait": False, "callback": "EXCEPTION"}
-        group_chat_setting["get_fav_list"] = {"wait": True, "callback": "CALL"}
-        group_chat_setting["add_group_fav"] = {"wait": False, "callback": "EXCEPTION"}
-        group_chat_setting["setu"] = {"wait": False, "callback": "EXCEPTION"}
 
     # 使用运行后钩子
     async def after_run(self, run_result: Prompts | None):
@@ -1307,6 +1297,7 @@ class GroupChatAgent(BaseAgent):
         self._run_loop = asyncio.create_task(self._run_with_payload())
 
     async def shutdown(self):
+        CONFIG_OBSERVER.remove(self)
         await self._cancel_force_speak_observers()
         await super().shutdown()
         if self._run_loop is not None:

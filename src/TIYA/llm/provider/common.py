@@ -175,3 +175,15 @@ def image_url(ref: MediaRef) -> str:
         return f"data:{ref.mime_type};base64,{ref.value}"
 
     raise ValueError(f"未准备的图片引用: {ref.kind}")
+
+
+def image_label(name: str, image_count: int) -> str:
+    """生成图片组前的说明。多张图片表示业务已经按播放顺序抽帧。"""
+    if image_count > 1:
+        animation = f"动图「{name}」" if name else "动图"
+        return f"以下 {image_count} 张图是{animation}按播放顺序抽取的帧"
+
+    if image_count == 1 and name:
+        return f"图片「{name}」"
+
+    return ""

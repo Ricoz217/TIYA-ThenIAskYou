@@ -17,7 +17,7 @@ from ..model import (
     ToolResponse,
 )
 from .base import Provider, ProviderFailure, Result, StreamText
-from .common import attach_native, image_url, native_items, tool_arguments
+from .common import attach_native, image_label, image_url, native_items, tool_arguments
 
 
 class Responses(Provider):
@@ -103,17 +103,23 @@ class Responses(Provider):
                 )
 
             elif isinstance(prompt, ImagePrompt):
-                content = [
-                    {
-                        "type": "input_image",
-                        **(
-                            {"file_id": ref.value}
-                            if ref.kind == "remote"
-                            else {"image_url": image_url(ref)}
-                        ),
-                    }
-                    for ref in media[prompt.id]
-                ]
+                refs = media[prompt.id]
+                content = []
+                label = image_label(prompt.name, len(refs))
+                if label:
+                    text_type = "output_text" if prompt.role == "assistant" else "input_text"
+                    content.append({"type": text_type, "text": label})
+
+                for ref in refs:
+                    image: Params = {"type": "input_image"}
+                    if ref.kind == "remote":
+                        image["file_id"] = ref.value
+
+                    else:
+                        image["image_url"] = image_url(ref)
+
+                    content.append(image)
+
                 items.append({"role": prompt.role, "content": content})
 
         payload: Params = {

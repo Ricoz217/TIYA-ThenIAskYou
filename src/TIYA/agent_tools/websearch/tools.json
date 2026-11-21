@@ -1,0 +1,8 @@
+{
+  "tools_setting": {
+    "search": {"wait": false, "callback": "ALWAYS"},
+    "url_map": {"wait": false, "callback": "ALWAYS"},
+    "extract": {"wait": false, "callback": "ALWAYS"},
+    "raw_crawl": {"wait": false, "callback": "ALWAYS"}
+  }
+}

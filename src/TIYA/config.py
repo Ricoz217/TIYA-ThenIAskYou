@@ -47,7 +47,7 @@ CONFIG_DIR = ROOT_DIR / "config"
 MEMORY_DIR = DATA_DIR / "memory"
 CHARACTER_DIR = DATA_DIR / "character"
 CONFIG_PATH = CONFIG_DIR / "config.yaml"
-BASE_SKILL_DIR = DATA_DIR / "skill"
+BASE_SKILL_DIR = (SRC_DIR / "agent_tools").resolve()
 PIXIV_CHUNKS_DIR = DATA_DIR / "pixiv" / "chunks"
 FILE_CACHE_DIR = DATA_DIR / "file_cache"
 
@@ -58,7 +58,6 @@ for _directory in (
     PRIVATE_CHATS_DIR,
     CONFIG_DIR,
     MEMORY_DIR,
-    BASE_SKILL_DIR,
     PIXIV_CHUNKS_DIR,
     FILE_CACHE_DIR
 ):
@@ -303,6 +302,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "eh": 0,
                 "chat_model": "YourModelPresetName",
                 "agent_model": "YourModelPresetName",
+                "terminal_enabled": False,
+                "terminal_sandbox": True,
                 "default_character": "抹布",
             },
             "Group_Default_Setting": {
@@ -330,6 +331,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "eh": 0,
                 "chat_model": "本地模型",
                 "agent_model": "本地模型",
+                "terminal_enabled": False,
+                "terminal_sandbox": True,
                 "default_character": "抹布",
             },
         }
@@ -822,6 +825,8 @@ COMMENT: dict[str, Any] = {
                     "speaker_round_limit": "发言LLM每个Context窗口的发言轮次上线",
                     "chat_model": "发言 LLM 的预设。type: str",
                     "agent_model": "群聊 Agent 的预设。type: str",
+                    "terminal_enabled": "是否允许此群的 Agent 打开终端，默认关闭。type: bool",
+                    "terminal_sandbox": "启用终端时是否使用 Docker 沙箱。关闭后以 TIYA 账户运行宿主 Shell。type: bool",
                     "default_character": "群聊和提问的默认人格，若不存在则会使用自带的'抹布'。type: str",
                 }
             },

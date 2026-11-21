@@ -15,7 +15,7 @@ from ..model import (
     ToolResponse,
 )
 from .base import Provider, Result, StreamText, merge_headers
-from .common import attach_native, native_items, tool_arguments
+from .common import attach_native, image_label, native_items, tool_arguments
 
 
 class Messages(Provider):
@@ -96,8 +96,13 @@ class Messages(Provider):
                 content = [{"type": "text", "text": prompt.text}]
 
             elif isinstance(prompt, ImagePrompt):
+                refs = media[prompt.id]
                 content = []
-                for ref in media[prompt.id]:
+                label = image_label(prompt.name, len(refs))
+                if label:
+                    content.append({"type": "text", "text": label})
+
+                for ref in refs:
                     if ref.kind == "remote":
                         source = {"type": "file", "file_id": ref.value}
 

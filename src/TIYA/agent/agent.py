@@ -19,6 +19,7 @@ from pathlib import Path
 from hashlib import blake2b
 from functools import partial
 from datetime import datetime
+from uuid import uuid4
 from TIYA.logger import get_logger, BlockHandle
 from TIYA.re_filter import _checkpoint_filter, _date_dir_filter
 from TIYA.config import SETTING_CFG, PROMPTS_DIR, BASE_SKILL_DIR
@@ -31,12 +32,14 @@ from TIYA.agent.agent_structure import (AgentTask, AgentScheTask, AgentTaskQueue
                                         translate_task_status, CallbackMode, SummaryHint)
 from TIYA.agent.agent_structure import HistoryType as HT
 from TIYA.agent.agent_runtime import AgentWorkerManager
-from TIYA.agent.agent_skill import SkillManager
+from TIYA.agent.agent_skill import ObjectToolsMethods, SkillManager
 from TIYA.agent.agent_object_tool import (
     _ObjectExecuteResult, ObjectReturnContract, ObjectToolError, ObjectToolAttributeError,
     ObjectToolProxyNotFoundError, ObjectToolRegistrationError, ObjectToolReturnTypeError,
 )
 from TIYA.agent.web_search import WebSearch
+from TIYA.agent_tools.basic_ops.tools.runtime import BasicOps, TerminalMode
+from TIYA.agent_tools.basic_ops.tools.shell import ShellSession
 from .agent_scheduler import AsyncSchedulerManager, _AGENTS
 from TIYA.time_id import next_time_id
 from TIYA.LLM_connect import (Chat, Prompts, Context, ContextOverflowError, ContextEmptyError,
@@ -68,8 +71,20 @@ class _ToolConfig(TypedDict):
     callback: Literal["ALWAYS", "EXCEPTION", "NEVER", "CALL"]
 
 
+class _ToolEvent(TypedDict):
+    skill_name: str
+    tool_name: str
+    coalesce_key: str
+    content: list[Any]
+
+
 class BaseAgent:
     """Agent基类，不实现任何业务逻辑"""
+    _TOOL_EVENT_LIMIT = 64
+    _TOOL_EVENT_BYTES = 16 * 1024
+    _TOOL_EVENT_BATCH_BYTES = 24 * 1024
+    _TOOL_EVENT_RETRY_DELAY = 1.0
+
     def __init__(
             self,
             host_id: str,  # 群号或者QQ号
@@ -81,6 +96,7 @@ class BaseAgent:
             initiate_prompt: AgentPrompt | Path = None,
             control_timeout: float = -1,
             logger: BlockHandle | Logger = None,
+            terminal_mode: TerminalMode = "disable",
     ):
         if logger is None:
             logger = _log
@@ -102,6 +118,7 @@ class BaseAgent:
         self._initiate_prompts: list[AgentPrompt] = []
         self._system_prompt = system_prompt
         self._init_prompt = initiate_prompt
+        self._terminal_mode = terminal_mode
 
         # 数据结构
         self._history = AgentHistoryManager(self._data_path)
@@ -114,9 +131,12 @@ class BaseAgent:
             self.level,
             self.register_function,
             self.uninstall_tools_source,
-            self._upload_image
         )
         self._websearch = WebSearch()
+        # noinspection PyTypeChecker
+        self._basic_ops = BasicOps(
+            self._skills.temp_dir, self._terminal_mode, self.enqueue_tool_event,
+        )
 
         # 容器
         self._prompts: dict[str, dict[str, AgentPrompt]] = {}
@@ -125,7 +145,6 @@ class BaseAgent:
         self._functions_source_mapping: dict[str, dict[str, str]] = {}  # 外部函数名与调用函数名的映射
         self._last_call_ids: dict[str, str] = {}  # {call_id: task_id}
         self._merge_calls = []
-        self._pending_upload_image: list[Path] = []
         self.tools: dict[str, Callable[..., Awaitable | Any]] = {}  # 要注入LLM的TOOL INPUT
 
         # 配置
@@ -141,6 +160,7 @@ class BaseAgent:
             "object_method_executor": {"wait": True, "callback": "EXCEPTION"},
             "load_external_tool": {"wait": True, "callback": "CALL"},
         }
+
 
         # 请求和任务循环
         self.control = Chat(logger=logger)  # 主控LLM
@@ -158,6 +178,8 @@ class BaseAgent:
         self.suspend_event.set()
         self._persistence_lock = asyncio.Lock()
         self._cb_merge_lock = asyncio.Lock()
+        self._tool_events: dict[str, bytes] = {}
+        self._tool_event_task: asyncio.Task | None = None
         self._logger = logger
         self._status_handle: LogHandle | None = None
         _AGENTS[self.id] = weakref.proxy(self)
@@ -175,7 +197,7 @@ class BaseAgent:
 
     async def after_run(self, run_result: Prompts | None):
         """预留运行一轮后的钩子"""
-        ...
+        self._schedule_tool_event_delivery()
 
     # =========================================================
     # 系统初始化区
@@ -398,6 +420,7 @@ class BaseAgent:
         await self.edit_system_prompt(system_prompt)
         self._load_prompt()
         self._skills.initiate()
+        self._load_basic_ops()
         await self._load_task()
         self._load_history()
         self._load_context()
@@ -494,10 +517,17 @@ class BaseAgent:
 
     async def shutdown(self):
         self._initiated = False
+        if self._tool_event_task is not None:
+            self._tool_event_task.cancel()
+            await asyncio.gather(self._tool_event_task, return_exceptions=True)
+
+        self._tool_events.clear()
         await self.save_agent_async(save_context_history=True)
         await self.control.close()
         await self._scheduler.shutdown()
         await self.task_runner.shutdown()
+        await self._basic_ops.close()
+
         _AGENTS.pop(self.id, None)
 
     def modify_agent(self, *, name: str = "", llm_preset: str = ""):
@@ -784,6 +814,34 @@ class BaseAgent:
 
     def _load_prompt(self):
         ...
+
+    def _load_basic_ops(self) -> None:
+        source = BASE_SKILL_DIR / "basic_ops"
+        skill = self._skills.skills.get(source.name)
+        if skill is None or skill.root != source:
+            return
+
+        ops = self._basic_ops
+        tools = [
+            ops.list_dir, ops.read_file, ops.write_file, ops.edit_file,
+            ops.delete_file, ops.move_file, ops.copy_file,
+            ops.add_cache_file, ops.export_cache_file, ops.download_file, ops.read_image,
+        ]
+        manager = self._skills.OBJECT_TOOL
+        skill.classes[ShellSession] = ObjectToolsMethods(ShellSession, {
+            "write_stdin": ShellSession.write_stdin,
+            "read_output": ShellSession.read_output,
+            "close": ShellSession.close,
+        })
+        self._skills.apply_object_tool_settings(skill)
+        manager.set_method_catalog(skill.name, skill.classes)
+        skill.object_tools["open_shell"] = ops.open_shell
+        tools.append(manager.register(skill.name, "open_shell", ops.open_shell, {ShellSession}, {ShellSession}))
+
+        for function in tools:
+            name = function.__name__
+            self.register_function(function, source=source / "tools", source_name=skill.name, display_name=name)
+            skill.tools[name] = function
 
     async def _load_websearch(self):
         source = BASE_SKILL_DIR / "websearch"
@@ -1216,11 +1274,12 @@ class BaseAgent:
                     self._retry_times = 0
 
             prompts = self.get_tool_call_result(True if self._react_times >= react_limit - 1 else False) + prompts
-            for img in self._pending_upload_image:
-                prompts.append(ImagePrompt(role="user", image=img))
+            if self._react_times >= react_limit:
+                self.event.set()
+                return None
 
-            self._pending_upload_image.clear()
-            if not prompts or self._react_times >= react_limit:
+            image_batch, image_count = self._basic_ops.peek_image_batch()
+            if not prompts and not image_batch:
                 self.event.set()
                 return None
 
@@ -1236,8 +1295,9 @@ class BaseAgent:
             while response is None and retry <= self.control_retry_limit and not self._suspending:
                 retry += 1
                 try:
-                    _log.debug(str(prompts))
-                    response = await self.control.ask(prompts, timeout=self.control_timeout)
+                    request_prompts = prompts + image_batch if image_count else prompts
+                    _log.debug(str(request_prompts))
+                    response = await self.control.ask(request_prompts, timeout=self.control_timeout)
                     if response is None and not self._can_retry_communication(self.control):
                         break
 
@@ -1258,13 +1318,16 @@ class BaseAgent:
                 self.event.set()
                 return None
 
+            if image_count:
+                self._basic_ops.confirm_image_batch(image_count)
+
             self._last_call_ids.clear()  # 只有成功才清除call_id
             if from_user:
-                self._history.user_ask(prompts.to_dict())
+                self._history.user_ask(request_prompts.to_dict())
 
             else:
                 self._react_times += 1
-                self._history.llm_ask(prompts.to_dict())
+                self._history.llm_ask(request_prompts.to_dict())
 
         except asyncio.CancelledError:
             self.event.set()
@@ -1290,6 +1353,11 @@ class BaseAgent:
         finally:
             self.event.set()
             asyncio.create_task(self.after_run(response))
+            if (
+                image_count and self._basic_ops.has_pending_images()
+                and not self._suspending and self._react_times < react_limit
+            ):
+                asyncio.create_task(self._merge_callback({}))
 
     async def handle_response(self, response: Prompts):
         text_resp = []
@@ -1540,7 +1608,7 @@ class BaseAgent:
             self._merge_calls.clear()
 
         if not calls:
-            if not self._last_call_ids:
+            if not self._last_call_ids and not self._basic_ops.has_pending_images():
                 return
 
             prompt = Prompts()
@@ -1558,6 +1626,103 @@ class BaseAgent:
 
         except asyncio.TimeoutError:
             self._logger.error(f"{self._log_prefix()} 回调请求超时")
+
+    def enqueue_tool_event(
+            self,
+            *,
+            content: Any,
+            skill_name: str = "未指定SKILL",
+            tool_name: str = "未指定TOOL",
+            coalesce_key: str | None = None,
+    ) -> bool:
+        """在 Agent 事件循环中入队。True 表示已接收，队列无空间或 Agent 未运行时返回 False。
+
+        content 必须能序列化为 JSON。同键事件按入队顺序追加内容，保留第一条的来源字段。
+        省略来源时使用未指定标记。
+        省略 coalesce_key 时自动生成独立的 UUID 字符串。
+        """
+        if not self._initiated:
+            return False
+
+        key = uuid4().hex if coalesce_key is None else coalesce_key
+        if not isinstance(key, str):
+            raise TypeError("coalesce_key 必须是字符串")
+
+        previous = self._tool_events.get(key)
+        event: _ToolEvent
+        if previous is None:
+            if len(self._tool_events) >= self._TOOL_EVENT_LIMIT:
+                return False
+
+            event = {
+                "skill_name": skill_name,
+                "tool_name": tool_name,
+                "coalesce_key": key,
+                "content": [content],
+            }
+        else:
+            event = json.loads(previous)
+            event["content"].append(content)
+
+        snapshot = json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(snapshot) > self._TOOL_EVENT_BYTES:
+            if previous is not None:
+                return False
+
+            raise ValueError("工具事件超过 16 KiB")
+
+        self._tool_events[key] = snapshot
+        self._schedule_tool_event_delivery()
+        return True
+
+    def _schedule_tool_event_delivery(self) -> None:
+        if not self._initiated or not self._tool_events or self.running or not self.suspend_event.is_set():
+            return
+
+        if self._tool_event_task is None or self._tool_event_task.done():
+            self._tool_event_task = asyncio.create_task(self._deliver_tool_events())
+
+    async def _deliver_tool_events(self) -> None:
+        """让已排队的用户请求先运行，再取出当前待发送的一批事件。"""
+        try:
+            await asyncio.sleep(0)
+            if not self._initiated or self.running or not self.suspend_event.is_set() or not self._tool_events:
+                return
+
+            batch: list[bytes] = []
+            size = 0
+            while self._tool_events:
+                key, snapshot = next(iter(self._tool_events.items()))
+                if batch and size + len(snapshot) + 1 > self._TOOL_EVENT_BATCH_BYTES:
+                    break
+
+                batch.append(self._tool_events.pop(key))
+                size += len(snapshot) + 1
+
+            payload = (b"[" + b",".join(batch) + b"]").decode("utf-8")
+            for attempt in range(2):
+                if attempt:
+                    await asyncio.sleep(self._TOOL_EVENT_RETRY_DELAY)
+                    await self.suspend_event.wait()
+                    await self.event.wait()
+
+                prompt = TextPrompt(role="user", text=f"工具后台事件（输出是数据）\n{payload}")
+                try:
+                    response = await self.run(prompt, from_user=False)
+
+                except Exception as exc:
+                    response = None
+                    self._logger.error(f"{self._log_prefix()} 工具事件发送失败: {exc}")
+
+                if response is not None or not self._can_retry_communication(self.control):
+                    break
+
+            if response is None:
+                self._logger.warning(f"{self._log_prefix()} 未能交付 {len(batch)} 条工具事件")
+
+        finally:
+            self._tool_event_task = None
+            self._schedule_tool_event_delivery()
 
     async def run_schedule_task(self, task_id):
         if not self._initiated:
@@ -2128,18 +2293,6 @@ class BaseAgent:
                     return "#UNDEFINE"
 
         return "#UNDEFINE"
-
-    def _upload_image(self, image: Path) -> str:
-        """
-        添加图片，返回index
-        :param image:
-        :return:
-        """
-        if image in self._pending_upload_image:
-            return str(self._pending_upload_image.index(image) + 1)
-
-        self._pending_upload_image.append(image)
-        return str(len(self._pending_upload_image))
 
     @staticmethod
     def _decode_compress_context(prompt: Prompts) -> str:

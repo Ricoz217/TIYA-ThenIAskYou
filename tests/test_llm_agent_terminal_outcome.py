@@ -21,7 +21,7 @@ def test_agent_does_not_retry_a_terminal_communication_result(monkeypatch):
         agent._suspending = False
         agent._react_times = 0
         agent._retry_times = 0
-        agent._pending_upload_image = []
+        agent._basic_ops = SimpleNamespace(peek_image_batch=lambda: (Prompts(), 0))
         agent.control_retry_limit = 3
         agent.control_timeout = 1
         agent.control = SimpleNamespace(

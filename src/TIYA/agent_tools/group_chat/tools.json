@@ -1,0 +1,21 @@
+{
+  "tools_setting": {
+    "get_single_message": {"wait": true, "callback": "CALL"},
+    "get_time_interval_messages": {"wait": true, "callback": "CALL"},
+    "get_image_detail": {"wait": false, "callback": "ALWAYS"},
+    "mute": {"wait": true, "callback": "NEVER"},
+    "unmute": {"wait": true, "callback": "NEVER"},
+    "get_news_by_date": {"wait": true, "callback": "CALL"},
+    "fetch_news": {"wait": false, "callback": "ALWAYS"},
+    "add_memory": {"wait": false, "callback": "EXCEPTION"},
+    "get_memory": {"wait": false, "callback": "ALWAYS"},
+    "search_memory": {"wait": false, "callback": "ALWAYS"},
+    "get_group_persona": {"wait": false, "callback": "ALWAYS"},
+    "get_member_persona": {"wait": false, "callback": "ALWAYS"},
+    "set_alias": {"wait": false, "callback": "EXCEPTION"},
+    "upload_file": {"wait": false, "callback": "EXCEPTION"},
+    "get_fav_list": {"wait": true, "callback": "CALL"},
+    "add_group_fav": {"wait": false, "callback": "EXCEPTION"},
+    "setu": {"wait": false, "callback": "EXCEPTION"}
+  }
+}

@@ -16,7 +16,7 @@ from ..model import (
     ToolResponse,
 )
 from .base import Provider, Result, StreamText
-from .common import image_url, tool_arguments
+from .common import image_label, image_url, tool_arguments
 
 
 class ChatCompletions(Provider):
@@ -90,8 +90,13 @@ class ChatCompletions(Provider):
                     messages.append(message)
 
             elif isinstance(prompt, ImagePrompt):
+                refs = media[prompt.id]
                 content = []
-                for ref in media[prompt.id]:
+                label = image_label(prompt.name, len(refs))
+                if label:
+                    content.append({"type": "text", "text": label})
+
+                for ref in refs:
                     if ref.kind == "remote":
                         if not self.accepts_image_files():
                             raise ValueError("当前 Chat 图片协议不支持 file_id")

@@ -1,0 +1,15 @@
+{
+  "tools_setting": {
+    "get_single_message": {"wait": true, "callback": "CALL"},
+    "get_time_interval_messages": {"wait": true, "callback": "CALL"},
+    "get_image_detail": {"wait": false, "callback": "ALWAYS"},
+    "get_news_by_date": {"wait": true, "callback": "CALL"},
+    "fetch_news": {"wait": false, "callback": "ALWAYS"},
+    "add_memory": {"wait": false, "callback": "EXCEPTION"},
+    "query_memory": {"wait": false, "callback": "ALWAYS"},
+    "get_persona": {"wait": false, "callback": "ALWAYS"},
+    "set_alias": {"wait": false, "callback": "EXCEPTION"},
+    "get_fav_list": {"wait": true, "callback": "CALL"},
+    "add_private_fav": {"wait": false, "callback": "EXCEPTION"}
+  }
+}

@@ -64,6 +64,65 @@ def test_provider_encodes_complete_tool_loop_and_preserves_native_parameters(cat
         assert payload["stream_options"]["include_usage"] is True
 
 
+@pytest.mark.parametrize(
+    ("category", "settings", "image_type", "media_kind"),
+    [
+        ("chat_completions", {}, "image_url", "url"),
+        (
+            "chat_completions",
+            {"chat_completions": {"image_file_format": "deepseek"}},
+            "file",
+            "remote",
+        ),
+        ("responses_api", {}, "input_image", "remote"),
+        ("anthropic_api", {}, "image", "base64"),
+    ],
+)
+def test_image_labels_precede_their_images_or_frame_group(
+    category, settings, image_type, media_kind
+):
+    provider = get_provider(candidate("", category, "test", "m", settings))
+    unnamed = ImagePrompt("user")
+    named = ImagePrompt("user", name="正面")
+    animation = ImagePrompt("user", name="招手")
+    unnamed_animation = ImagePrompt("user")
+    context = Context(
+        TextPrompt("user", "比较这些图"), unnamed, named, animation, unnamed_animation
+    )
+    if media_kind == "url":
+        first = MediaRef("url", "https://test/first.png", "image/png")
+        second = MediaRef("url", "https://test/second.png", "image/png")
+
+    else:
+        first = MediaRef(media_kind, "Zmlyc3Q=", "image/png")
+        second = MediaRef(media_kind, "c2Vjb25k", "image/png")
+
+    payload = provider.encode(context, {
+        unnamed.id: [first],
+        named.id: [second],
+        animation.id: [first, second],
+        unnamed_animation.id: [second, first],
+    })
+
+    item_key = "input" if category == "responses_api" else "messages"
+    text_type = "input_text" if category == "responses_api" else "text"
+    block_counts = [len(item["content"]) for item in payload[item_key]]
+    assert block_counts == ([1, 1, 2, 3, 3] if category == "responses_api" else [10])
+    blocks = [block for item in payload[item_key] for block in item["content"]]
+    assert [block["type"] for block in blocks] == [
+        text_type, image_type, text_type, image_type,
+        text_type, image_type, image_type, text_type, image_type, image_type,
+    ]
+    assert [block["text"] for block in blocks if block["type"] == text_type] == [
+        "比较这些图",
+        "图片「正面」",
+        "以下 2 张图是动图「招手」按播放顺序抽取的帧",
+        "以下 2 张图是动图按播放顺序抽取的帧",
+    ]
+    assert blocks[5] == blocks[1] == blocks[9]
+    assert blocks[6] == blocks[3] == blocks[8]
+
+
 def test_image_file_id_shapes_are_explicit_and_not_inferred_from_names():
     picture = ImagePrompt("user", b"")
     context = Context(picture)

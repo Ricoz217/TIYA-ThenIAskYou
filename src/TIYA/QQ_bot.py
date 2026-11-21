@@ -25,6 +25,7 @@ from TIYA.relatedness import close_relatedness_runtime
 from TIYA.storage_cleanup import run_auto_storage_cleanup
 from TIYA.storage_runtime import close_storage_runtime, start_storage_runtime
 from TIYA.executor import shutdown_all as shutdown_executors
+from TIYA.timer import TIMER
 from TIYA.auto_mapping import shutdown_automapping
 from TIYA.event_loop_monitor import EventLoopLagMonitor
 from TIYA.runtime_control import (
@@ -236,6 +237,8 @@ def main():
             name="tiya-storage-cleanup",
         )
 
+    mybot.load_tiya_modules(TIMER.start)  # 启动timer
+
     # =========================================================
     # 执行网络连接
     # =========================================================
@@ -311,6 +314,7 @@ def main():
         pause_before_exit(f"程序初始化失败:\n{mybot.startup_error}")
         return
 
+
     # =========================================================
     # 主线程直接命令函数
     # =========================================================
@@ -346,6 +350,7 @@ def main():
 
     async def shutdown_all():
         nonlocal auto_cleanup_task, event_loop_monitor
+        TIMER.stop()  # 关闭计时器
         cleanup_task = auto_cleanup_task
         auto_cleanup_task = None
         if cleanup_task is not None:

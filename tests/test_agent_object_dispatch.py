@@ -242,7 +242,7 @@ def test_queued_object_call_rejects_a_reclaimed_instance(object_agent):
         agent, manager, _, page, object_id = object_agent
         await submit_from_parent(agent, object_id)
         child = agent._task_queue.tasks[agent._last_call_ids["call-1"]]
-        manager.kill_object(object_id)
+        await manager.kill_object(object_id)
         with pytest.raises(ObjectToolError):
             await next(iter(child.function.values()))(**child.input_params)
 
@@ -261,9 +261,43 @@ def test_finished_child_does_not_keep_instance_alive(object_agent):
         child = agent._task_queue.tasks[agent._last_call_ids["call-1"]]
         del page
         await next(iter(child.function.values()))(**child.input_params)
-        manager.kill_object(object_id)
+        await manager.kill_object(object_id)
         gc.collect()
         assert reference() is None
+
+    asyncio.run(scenario())
+
+
+def test_object_reclaim_closes_sync_and_expired_async_resources(object_agent):
+    async def scenario():
+        _, manager, _, _, _ = object_agent
+        owner_thread = threading.get_ident()
+        sync_threads = []
+        finished = asyncio.Event()
+
+        class SyncResource:
+            def close(self):
+                sync_threads.append(threading.get_ident())
+
+        class AsyncResource:
+            async def close(self):
+                assert self_id not in manager._hook_objects
+                finished.set()
+
+        sync_id = manager.create_proxy(SyncResource(), "demo", "sync_resource")
+        await manager.kill_object(sync_id)
+        await manager.kill_object(sync_id)
+        assert len(sync_threads) == 1 and sync_threads[0] != owner_thread
+
+        self_id = manager.create_proxy(AsyncResource(), "demo", "async_resource")
+        proxy = manager._get_object_proxy(self_id)
+        proxy.renew(0)
+        assert proxy.object is None
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(object_module.time, "time", lambda: 10**12)
+            manager._drain_expired_object()
+
+        await asyncio.wait_for(finished.wait(), 1)
 
     asyncio.run(scenario())
 
@@ -318,9 +352,13 @@ def test_skill_loads_aliased_object_method_settings(tmp_path):
     )
     (tmp_path / "tools.json").write_text(json.dumps({
         "objects": {"Browser": "session:Session"},
-        "tools_setting": {"Browser.title": {"wait": True, "callback": "EXCEPTION"}},
+        "tools_setting": {
+            "create": {"callback": "ALWAYS"},
+            "Browser.title": {"wait": True, "callback": "EXCEPTION"},
+        },
     }), encoding="utf-8")
     skill = SKILL(name="dispatch_demo", description="demo", root=tmp_path)
     skills = SkillManager(tmp_path, "default", lambda **kwargs: None, lambda _: None, lambda _: None)
     skills._load_skill_addition_tools(skill)
+    assert skills.tools_default_setting[skill.name]["create"] == {"callback": "ALWAYS"}
     assert next(iter(skill.classes.values())).settings["title"] == {"wait": True, "callback": "EXCEPTION"}

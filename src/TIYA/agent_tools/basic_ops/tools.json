@@ -1,0 +1,19 @@
+{
+  "tools_setting": {
+    "list_dir": {"wait": false, "callback": "CALL"},
+    "read_file": {"wait": false, "callback": "CALL"},
+    "write_file": {"wait": false, "callback": "CALL"},
+    "edit_file": {"wait": false, "callback": "CALL"},
+    "delete_file": {"wait": false, "callback": "CALL"},
+    "move_file": {"wait": false, "callback": "CALL"},
+    "copy_file": {"wait": false, "callback": "CALL"},
+    "add_cache_file": {"wait": false, "callback": "CALL"},
+    "export_cache_file": {"wait": false, "callback": "CALL"},
+    "download_file": {"wait": false, "callback": "CALL"},
+    "read_image": {"wait": false, "callback": "CALL"},
+    "open_shell": {"wait": false, "callback": "CALL"},
+    "ShellSession.write_stdin": {"wait": false, "callback": "CALL"},
+    "ShellSession.read_output": {"wait": false, "callback": "CALL"},
+    "ShellSession.close": {"wait": false, "callback": "CALL"}
+  }
+}

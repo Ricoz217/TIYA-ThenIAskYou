@@ -9,13 +9,13 @@ import time
 import inspect
 import json
 import heapq
+import asyncio
 
 from functools import reduce, wraps
 from itertools import count
 from math import ceil, isfinite
 from operator import or_
 from dataclasses import dataclass
-from datetime import datetime
 from types import UnionType
 from typing import (
     Annotated,
@@ -34,8 +34,11 @@ from typing import (
 
 from TIYA.time_id import next_time_id
 from TIYA.config import SETTING_CFG
+from TIYA.executor import AGENT_EXECUTOR
 from TIYA.llm.tool_schema import build_tool_payloads
+from TIYA.timer import TIMER, TimeInterval
 from TIYA.logger import get_logger
+from TIYA.utils import timestamp2text
 
 if TYPE_CHECKING:
     from TIYA.agent.agent_skill import ObjectToolsMethods
@@ -100,7 +103,6 @@ class ObjectProxy:
     def object(self) -> type | None:
         """没啥用，就是防御一下乱改代理的类"""
         if self.expired():
-            self.kill()
             return None
 
         return self._hook_object
@@ -108,7 +110,6 @@ class ObjectProxy:
     @property
     def class_name(self) -> str | None:
         if self.expired():
-            self.kill()
             return None
 
         return self._hook_object.__name__
@@ -116,39 +117,39 @@ class ObjectProxy:
     def expire_at_timestamp(self) -> float:
         return self.renewal_time + self.ttl
 
-    def expire_at(self, now: float | None = None) -> str:
+    def expire_at(self) -> str:
         """返回自动回收的提示字符串，主要是 LLM 阅读友好"""
-        if now is None:
-            now = time.time()
-
         expire = self.renewal_time + self.ttl
-        remaining = expire - now
-        if remaining <= 0:
-            return "已过期"
+        return timestamp2text(expire)
 
-        elif remaining <= 60:
-            return "一分钟内"
-
-        elif remaining <= 3600:
-            if remaining == 3600:
-                return "1 小时"
-
-            minutes = ceil(remaining / 60)
-            return f"{minutes} 分钟"
-
-        elif remaining <= 3600 * 6:
-            if remaining == 3600 * 6:
-                return "6 小时"
-
-            total_minutes = ceil(remaining / 60)
-            hours, minutes = divmod(total_minutes, 60)
-            if minutes == 0:
-                return f"{hours} 小时"
-
-            return f"{hours} 小时 {minutes} 分钟"
-
-        else:
-            return datetime.fromtimestamp(expire).isoformat()
+        # 花里胡哨
+        # remaining = expire - now
+        # if remaining <= 0:
+        #     return "已过期"
+        #
+        # elif remaining <= 60:
+        #     return "一分钟内"
+        #
+        # elif remaining <= 3600:
+        #     if remaining == 3600:
+        #         return "1 小时"
+        #
+        #     minutes = ceil(remaining / 60)
+        #     return f"{minutes} 分钟"
+        #
+        # elif remaining <= 3600 * 6:
+        #     if remaining == 3600 * 6:
+        #         return "6 小时"
+        #
+        #     total_minutes = ceil(remaining / 60)
+        #     hours, minutes = divmod(total_minutes, 60)
+        #     if minutes == 0:
+        #         return f"{hours} 小时"
+        #
+        #     return f"{hours} 小时 {minutes} 分钟"
+        #
+        # else:
+        #     return datetime.fromtimestamp(expire).isoformat()
 
     def expired(self, now: float | None = None) -> bool:
         """判断是否过期"""
@@ -184,6 +185,11 @@ class _ObjectRenewResult(TypedDict):
     object_id: str
     ttl: float
     expires_at: str
+
+
+class _ObjectActiveListResult(TypedDict):
+    objects: dict
+    message: str
 
 
 class _ObjectInfoResult(TypedDict):
@@ -230,6 +236,8 @@ class AgentObjectToolManager:
         self._object_identity_mapping: dict[int, str] = {}  # {id(object): object_id}
         self._method_catalogs: dict[str, dict[type, ObjectToolsMethods]] = {}
         self._ttl_heap = []
+        self._close_tasks: set[asyncio.Task[None]] = set()
+        TIMER.register_sync(self._drain_expired_object, TimeInterval.FIVE_MINUTE)
 
     # =========================================================
     # 框架逻辑
@@ -587,10 +595,9 @@ class AgentObjectToolManager:
 
     def _drain_expired_object(self):
         """回收已经过期的对象"""
-
         # 直接用堆，O(1)检查
         now = time.time()
-        while self._ttl_heap[0][0] < now:
+        while self._ttl_heap and self._ttl_heap[0][0] < now:
             _, _, object_id = heapq.heappop(self._ttl_heap)
             proxy = self._hook_objects.get(object_id)
             if proxy is None:
@@ -601,19 +608,43 @@ class AgentObjectToolManager:
                 heapq.heappush(self._ttl_heap, (proxy.expire_at_timestamp(), next(self.COUNTER), object_id))
                 continue
 
-            self._hook_objects.pop(object_id, None)
-            self._object_identity_mapping.pop(id(proxy.object), None)
-            proxy.kill()
+            self._kill_proxy(object_id)
 
-    def _kill_proxy(self, object_id: str):
-        """不报错方法，对象不存在会静默退出"""
-        proxy = self._hook_objects.get(object_id)
+    def _kill_proxy(self, object_id: str) -> asyncio.Task[None] | None:
+        """移除对象 ID，有 close 方法时在 Agent 事件循环中安排关闭。"""
+        proxy = self._hook_objects.pop(object_id, None)
         if proxy is None:
-            return
+            return None
 
-        self._hook_objects.pop(object_id, None)
-        self._object_identity_mapping.pop(id(proxy.object), None)
+        instance = proxy._hook_object
+        self._object_identity_mapping.pop(id(instance), None)
         proxy.kill()
+        try:
+            close = getattr(instance, "close", None)
+        except Exception as exc:
+            _log.error(f"托管对象 [{object_id}] 获取 close 方法失败", exc=exc)
+            return None
+
+        if not callable(close):
+            return None
+
+        task = asyncio.create_task(self._close_object(object_id, close))
+        self._close_tasks.add(task)
+        task.add_done_callback(self._close_tasks.discard)
+        return task
+
+    @staticmethod
+    async def _close_object(object_id: str, close: Callable[[], Any]) -> None:
+        try:
+            if inspect.iscoroutinefunction(close):
+                await close()
+            else:
+                result = await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, close)
+                if inspect.isawaitable(result):
+                    await result
+
+        except Exception as exc:
+            _log.error(f"托管对象 [{object_id}] 关闭失败", exc=exc)
 
     # =========================================================
     # 模块接口，不直接给 LLM
@@ -627,6 +658,16 @@ class AgentObjectToolManager:
     ) -> str:
         """托管一个对象，返回 object_id，提供给外部使用"""
         return self._store_object(result=obj, skill_name=skill_name, source_name=method_name)
+
+    def active_object_list(self) -> dict:
+        if not self._hook_objects:
+            return {}
+
+        result = {}
+        for object_id, proxy in self._hook_objects.items():
+            result.setdefault(proxy.source_skill_name, {}).setdefault(proxy.source_method_name, []).append(object_id)
+
+        return result
 
     # =========================================================
     # 对象方法通用接口，直接对接 LLM
@@ -732,20 +773,22 @@ class AgentObjectToolManager:
             expires_at=proxy.expire_at()
         )
 
-    def get_active_object_list(self) -> dict:
+    def get_active_object_list(self) -> _ObjectActiveListResult:
         """
         获取活跃对象列表.
         :return: 成功/失败: 返回当前活跃的对象结果字典，按照 `skill_name -> tool_name -> object_id` 划分
         """
-        if not self._hook_objects:
-            return {}
+        objects = self.active_object_list()
+        if not objects:
+            return _ObjectActiveListResult(
+                objects=objects,
+                message="无活跃对象"
+            )
 
-        self._drain_expired_object()
-        result = {}
-        for object_id, proxy in self._hook_objects.items():
-            result.setdefault(proxy.source_skill_name, {}).setdefault(proxy.source_method_name, []).append(object_id)
-
-        return result
+        return _ObjectActiveListResult(
+                objects=objects,
+                message="获取成功"
+            )
 
     def get_object_info(self, object_id: str) -> _ObjectInfoResult:
         """
@@ -766,7 +809,7 @@ class AgentObjectToolManager:
             object_class_name=proxy.class_name,
             source_skill_name=proxy.source_skill_name,
             source_tool_name=proxy.source_method_name,
-            expired_at=proxy.expire_at(now),
+            expired_at=proxy.expire_at(),
             attributes=attributes,
             methods=methods
         )
@@ -828,19 +871,22 @@ class AgentObjectToolManager:
             message=message,
         )
 
-    def kill_object(self, object_id) -> _ObjectKillResult:
+    async def kill_object(self, object_id: str) -> _ObjectKillResult:
         """
-        输入 object_id 显式回收对象，回收后的对象无法再调用.
+        输入 object_id 显式回收对象，并尝试执行对象的 close()。
         :param object_id: 已托管对象的 ID.
         :return: 操作结果字典
         """
-        self._kill_proxy(object_id)
+        closing = self._kill_proxy(object_id)
+        if closing is not None:
+            await asyncio.shield(closing)
+
         return _ObjectKillResult(
             object_id=[object_id],
             message="已回收以上对象"
         )
 
-    def kill_object_many(self, skill_name: str, method_name: str = "") -> _ObjectKillResult:
+    async def kill_object_many(self, skill_name: str, method_name: str = "") -> _ObjectKillResult:
         """
         根据 SKILL 和工具名字批量回收对象，每次调用最多指定一个 SKILL，回收后的对象无法再调用.
         :param skill_name: 必须传入.
@@ -859,7 +905,9 @@ class AgentObjectToolManager:
 
         object_ids = [proxy.object_id for proxy in select]
         for oid in object_ids:
-            self._kill_proxy(oid)
+            closing = self._kill_proxy(oid)
+            if closing is not None:
+                await asyncio.shield(closing)
 
         return _ObjectKillResult(
             object_id=object_ids,

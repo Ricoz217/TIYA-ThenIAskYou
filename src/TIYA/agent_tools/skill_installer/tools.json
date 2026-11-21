@@ -1,0 +1,18 @@
+{
+  "tools_setting": {
+    "install_skill": {"wait": true, "callback": "CALL"},
+    "load_skill": {"wait": true, "callback": "CALL"},
+    "list_skills": {"wait": true, "callback": "CALL"},
+    "uninstall_skill": {"wait": true, "callback": "CALL"},
+    "get_skill_content": {"wait": true, "callback": "CALL"},
+    "get_content": {"wait": true, "callback": "CALL"},
+    "set_content": {"wait": true, "callback": "CALL"},
+    "remove_path": {"wait": true, "callback": "EXCEPTION"},
+    "list_dir": {"wait": true, "callback": "CALL"},
+    "load_tools_from_python_file": {"wait": true, "callback": "CALL"},
+    "execute_script": {"wait": false, "callback": "CALL"},
+    "is_skill": {"wait": true, "callback": "CALL"},
+    "download_file": {"wait": false, "callback": "ALWAYS"},
+    "get_hash_name": {"wait": true, "callback": "CALL"}
+  }
+}
