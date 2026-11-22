@@ -362,6 +362,20 @@ class AgentStore:
             connection.execute("BEGIN")
             return self._read_goal(connection, goal_id)
 
+    def get_goal_for_step(self, step_id: str) -> Goal:
+        """在同一读事务内定位步骤所属目标并读取其任务关联。"""
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN")
+            row = connection.execute(
+                """SELECT goals.id FROM goals, json_each(goals.steps) AS step
+                   WHERE json_extract(step.value, '$.id') = ?""",
+                (step_id,),
+            ).fetchone()
+            if row is None:
+                raise GoalNotFoundError(f"步骤 [{step_id}] 不存在")
+
+            return self._read_goal(connection, row[0])
+
     @staticmethod
     def _read_goal(connection: sqlite3.Connection, goal_id: str) -> Goal:
         row = connection.execute(

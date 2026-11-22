@@ -59,6 +59,7 @@ def normalize(context: Context) -> Context:
                             "response": source_message.response,
                         },
                         ensure_ascii=False,
+                        indent=2,
                         default=str,
                     ),
                 )

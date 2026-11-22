@@ -45,6 +45,7 @@ from TIYA.agent_tools.acm.tools.agent_acm import AgentACM, prepare_acm_prompt
 from TIYA.agent_tools.basic_ops.tools.runtime import BasicOps, TerminalMode
 from TIYA.agent_tools.basic_ops.tools.shell import ShellSession
 from TIYA.agent_tools.goal.tools.agent_goal import AgentGoalManager
+from TIYA.agent_tools.refold.tools.agent_refold import AgentRefold
 from .agent_scheduler import AsyncSchedulerManager, _AGENTS
 from TIYA.time_id import next_time_id
 from TIYA.LLM_connect import (Chat, Prompts, Context, ContextOverflowError, ContextEmptyError,
@@ -187,7 +188,7 @@ class BaseAgent:
         self.suspend_event.set()
         self._persistence_lock = asyncio.Lock()
         self._cb_merge_lock = asyncio.Lock()
-        self._tool_events: dict[str, bytes] = {}
+        self._tool_events: dict[str, tuple[_ToolEvent, int]] = {}
         self._tool_event_task: asyncio.Task | None = None
         self._logger = logger
         self._status_handle: LogHandle | None = None
@@ -430,6 +431,7 @@ class BaseAgent:
         self._load_basic_ops()
         self._load_goal_skill()
         await self._load_acm_skill()
+        self._load_refold_skill()
         # self._load_websearch()
         await self._load_state()
         self.control.replace_context(self._context.current_window)
@@ -711,6 +713,21 @@ class BaseAgent:
 
         self._acm = acm
         for function in (acm.set_note, acm.delete_note, acm.read_note, acm.clear_note):
+            name = function.__name__
+            self.register_function(function, source=source / "tools", source_name=skill.name, display_name=name)
+            skill.tools[name] = function
+
+    def _load_refold_skill(self) -> None:
+        source = BASE_SKILL_DIR / "refold"
+        skill = self._skills.skills.get(source.name)
+        if skill is None or skill.root != source:
+            return
+
+        refold = AgentRefold(
+            self._context, self._history, self._store,
+            task_lookup=lambda task_id: self._get_task_lookup().get(task_id),
+        )
+        for function in (refold.list_windows, refold.list_entries, refold.refold):
             name = function.__name__
             self.register_function(function, source=source / "tools", source_name=skill.name, display_name=name)
             skill.tools[name] = function
@@ -1534,29 +1551,35 @@ class BaseAgent:
             raise TypeError("coalesce_key 必须是字符串")
 
         previous = self._tool_events.get(key)
+        if previous is None and len(self._tool_events) >= self._TOOL_EVENT_LIMIT:
+            return False
+
+        snapshot = copy.deepcopy(content)
+        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False)
         event: _ToolEvent
         if previous is None:
-            if len(self._tool_events) >= self._TOOL_EVENT_LIMIT:
-                return False
-
             event = {
                 "skill_name": skill_name,
                 "tool_name": tool_name,
                 "coalesce_key": key,
-                "content": [content],
+                "content": [],
             }
-        else:
-            event = json.loads(previous)
-            event["content"].append(content)
+            size = sum(len(chunk.encode("utf-8")) for chunk in encoder.iterencode(event))
 
-        snapshot = json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if len(snapshot) > self._TOOL_EVENT_BYTES:
+        else:
+            event, size = previous
+            size += len(", ")
+
+        # 大小仍按无缩进的 JSON 计算，每次只校验新增内容。
+        size += sum(len(chunk.encode("utf-8")) for chunk in encoder.iterencode(snapshot))
+        if size > self._TOOL_EVENT_BYTES:
             if previous is not None:
                 return False
 
             raise ValueError("工具事件超过 16 KiB")
 
-        self._tool_events[key] = snapshot
+        event["content"].append(snapshot)
+        self._tool_events[key] = (event, size)
         self._schedule_tool_event_delivery()
         return True
 
@@ -1574,17 +1597,18 @@ class BaseAgent:
             if not self._initiated or self.running or not self.suspend_event.is_set() or not self._tool_events:
                 return
 
-            batch: list[bytes] = []
+            batch: list[_ToolEvent] = []
             size = 0
             while self._tool_events:
-                key, snapshot = next(iter(self._tool_events.items()))
-                if batch and size + len(snapshot) + 1 > self._TOOL_EVENT_BATCH_BYTES:
+                key, (event, event_size) = next(iter(self._tool_events.items()))
+                if batch and size + event_size + 1 > self._TOOL_EVENT_BATCH_BYTES:
                     break
 
-                batch.append(self._tool_events.pop(key))
-                size += len(snapshot) + 1
+                self._tool_events.pop(key)
+                batch.append(event)
+                size += event_size + 1
 
-            payload = (b"[" + b",".join(batch) + b"]").decode("utf-8")
+            payload = json.dumps(batch, ensure_ascii=False, allow_nan=False, indent=2)
             for attempt in range(2):
                 if attempt:
                     await asyncio.sleep(self._TOOL_EVENT_RETRY_DELAY)

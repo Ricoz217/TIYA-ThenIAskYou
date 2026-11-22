@@ -88,7 +88,7 @@ class Messages(Provider):
                     {
                         "type": "tool_result",
                         "tool_use_id": prompt.call_id,
-                        "content": json.dumps(prompt.response, ensure_ascii=False),
+                        "content": json.dumps(prompt.response, ensure_ascii=False, indent=2),
                     }
                 ]
 

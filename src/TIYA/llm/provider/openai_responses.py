@@ -80,7 +80,7 @@ class Responses(Provider):
                     {
                         "type": "function_call_output",
                         "call_id": prompt.call_id,
-                        "output": json.dumps(prompt.response, ensure_ascii=False),
+                        "output": json.dumps(prompt.response, ensure_ascii=False, indent=2),
                     }
                 )
 

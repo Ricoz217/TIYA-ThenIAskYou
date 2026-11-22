@@ -790,11 +790,14 @@ def test_agent_owns_event_delivery_and_coalesces_content(monkeypatch):
         agent.control = SimpleNamespace()
         monkeypatch.setattr(agent, "_TOOL_EVENT_RETRY_DELAY", 0)
         seen = []
+        sent_text = []
         sent = asyncio.Event()
 
         async def run(prompt, from_user):
             assert not from_user
-            seen.append(json.loads(prompt.text.split("\n", 1)[1]))
+            text = prompt.text.split("\n", 1)[1]
+            sent_text.append(text)
+            seen.append(json.loads(text))
             if len(seen) == 1:
                 return None
 
@@ -833,6 +836,7 @@ def test_agent_owns_event_delivery_and_coalesces_content(monkeypatch):
             assert agent._tool_event_task is None
             merged, separate = seen[0]
             assert seen[1] == seen[0]
+            assert sent_text[0] == sent_text[1] == json.dumps(seen[0], ensure_ascii=False, indent=2)
             assert merged == {"skill_name": "demo", "tool_name": "open",
                               "coalesce_key": "stream", "content": [{"line": 1}, {"line": 2}, {"line": 3}]}
             assert separate["content"] == ["demo.png"]
@@ -850,6 +854,29 @@ def test_agent_owns_event_delivery_and_coalesces_content(monkeypatch):
                 await asyncio.gather(agent._tool_event_task, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+def test_agent_tool_event_rejects_invalid_or_oversized_content_before_enqueuing(monkeypatch):
+    agent = object.__new__(BaseAgent)
+    agent._tool_events = {}
+    agent._initiated = True
+    agent.event = asyncio.Event()
+    source = {"skill_name": "demo", "tool_name": "open", "coalesce_key": "key"}
+    event = {**source, "content": ["中文"]}
+    event_bytes = len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+    monkeypatch.setattr(agent, "_TOOL_EVENT_BYTES", event_bytes)
+
+    assert agent.enqueue_tool_event(**source, content="中文")
+    assert not agent.enqueue_tool_event(**source, content="more")
+    assert agent.enqueue_tool_event(**{**source, "coalesce_key": "new"}, content="中文")
+    with pytest.raises(ValueError, match="16 KiB"):
+        agent.enqueue_tool_event(**{**source, "coalesce_key": "big"}, content="中文 too large")
+
+    with pytest.raises(ValueError):
+        agent.enqueue_tool_event(**source, content=float("nan"))
+
+    with pytest.raises(TypeError):
+        agent.enqueue_tool_event(**source, content=object())
 
 
 @pytest.mark.parametrize("enabled", [False, True])

@@ -147,7 +147,7 @@ def _prompt_text(prompt: BasePrompt) -> str:
         )
 
     elif isinstance(prompt, ToolResponse):
-        text = json.dumps(prompt.response, ensure_ascii=False, default=str)
+        text = json.dumps(prompt.response, ensure_ascii=False, indent=2, default=str)
 
     elif isinstance(prompt, ToolInput):
         text = json.dumps(

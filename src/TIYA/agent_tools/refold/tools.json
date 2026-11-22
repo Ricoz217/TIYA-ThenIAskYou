@@ -1,0 +1,16 @@
+{
+  "tools_setting": {
+    "list_windows": {
+      "wait": true,
+      "callback": "CALL"
+    },
+    "list_entries": {
+      "wait": true,
+      "callback": "CALL"
+    },
+    "refold": {
+      "wait": true,
+      "callback": "CALL"
+    }
+  }
+}

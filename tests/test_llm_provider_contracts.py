@@ -57,11 +57,19 @@ def test_provider_encodes_complete_tool_loop_and_preserves_native_parameters(cat
     if category == "responses_api":
         assert payload["instructions"] == "rules"
         assert payload["tools"][0]["strict"] is False
+        tool_content = next(item["output"] for item in payload["input"] if item.get("type") == "function_call_output")
     elif category == "anthropic_api":
         assert payload["system"] == "rules"
         assert payload["messages"][1]["content"][1]["type"] == "tool_use"
+        tool_content = next(
+            block["content"] for message in payload["messages"] for block in message["content"]
+            if block["type"] == "tool_result"
+        )
     else:
         assert payload["stream_options"]["include_usage"] is True
+        tool_content = next(message["content"] for message in payload["messages"] if message["role"] == "tool")
+
+    assert tool_content == '{\n  "result": "x"\n}'
 
 
 @pytest.mark.parametrize(

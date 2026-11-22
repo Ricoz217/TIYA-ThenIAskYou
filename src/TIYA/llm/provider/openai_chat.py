@@ -64,7 +64,7 @@ class ChatCompletions(Provider):
                     {
                         "role": "tool",
                         "tool_call_id": prompt.call_id,
-                        "content": json.dumps(prompt.response, ensure_ascii=False),
+                        "content": json.dumps(prompt.response, ensure_ascii=False, indent=2),
                     }
                 )
 
