@@ -47,6 +47,11 @@ if TYPE_CHECKING:
 _log = get_logger()
 
 
+def object_class_key(cls: type) -> str:
+    """标识对象类，供方法 schema 和执行任务使用。"""
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
 class ObjectToolError(Exception):
     """所有对象工具错误的基类"""
 
@@ -208,6 +213,7 @@ class _ObjectInfoResult(TypedDict):
 class _ObjectToolSchemaResult(TypedDict):
     object_id: str
     object_class_name: str
+    object_class_key: str
     source_skill_name: str
     source_tool_name: str
     schema: dict
@@ -217,6 +223,7 @@ class _ObjectToolSchemaResult(TypedDict):
 class _ObjectExecuteResult(TypedDict):
     object_id: str
     object_class_name: str
+    object_class_key: str
     source_skill_name: str
     source_tool_name: str
     exceptions: list[str]
@@ -823,7 +830,8 @@ class AgentObjectToolManager:
         获取指定对象的指定方法的详细调用 schema.
         :param object_id: 对象id.
         :param method_name: 对象方法名，可先调用 `get_object_info` 获取.
-        :return: 成功: 操作结果字典; 失败: 抛出异常
+        :return: 返回对象 ID、来源 SKILL 和工具、类名、完整类标识 object_class_key、方法 schema 和说明。
+            同一 SKILL 下具有相同类标识的对象共用该方法 schema。失败时抛出异常。
         """
         proxy = self._get_object_proxy(object_id)
         obj = proxy.object
@@ -869,6 +877,7 @@ class AgentObjectToolManager:
         return _ObjectToolSchemaResult(
             object_id=object_id,
             object_class_name=obj_class.__name__,
+            object_class_key=object_class_key(obj_class),
             source_skill_name=proxy.source_skill_name,
             source_tool_name=proxy.source_method_name,
             schema=schema,  # type: ignore

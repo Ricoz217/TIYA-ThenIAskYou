@@ -92,13 +92,16 @@ def test_base_agent_overflow_installs_new_context_and_keeps_first_request(tmp_pa
         agent._save_checkpoint_async.assert_awaited_once()
         agent.save_agent_async.assert_awaited_once_with(save_context_history=True)
 
-        # 已提交的笔记不会在普通轮次重复注入，后续更新会随下一次正常请求发送。
         agent.get_tool_call_result = lambda _: Prompts()
+        snapshot = Mock(wraps=agent._acm.snapshot)
+        monkeypatch.setattr(agent._acm, "snapshot", snapshot)
         await agent.run(TextPrompt("user", "继续"))
         assert "# ACM" not in str(calls[-1])
-        await agent._acm.set_note("协作约定", "复测沿用原文件")
+        updated = await agent._acm.set_note("协作约定", "复测沿用原文件")
+        assert "复测沿用原文件" in updated["markdown"]
         await agent.run(TextPrompt("user", "复测"))
-        assert "复测沿用原文件" in str(calls[-1])
+        assert "# ACM" not in str(calls[-1])
+        snapshot.assert_not_called()
         await agent.control.close()
 
     monkeypatch.setattr(agent_module, "SETTING_CFG", SimpleNamespace(Agent=SimpleNamespace(

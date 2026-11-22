@@ -1,4 +1,6 @@
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -9,7 +11,7 @@ from TIYA.agent.agent_skill import SkillManager
 from TIYA.agent.agent_store import AgentStore
 from TIYA.agent.agent_structure import AgentHistoryManager
 from TIYA.agent_tools.acm.tools import agent_acm
-from TIYA.agent_tools.acm.tools.agent_acm import AgentACM, prepare_acm_prompt
+from TIYA.agent_tools.acm.tools.agent_acm import AgentACM
 from TIYA.agent_tools.goal.tools.agent_goal import AgentGoalManager
 from TIYA.config import BASE_SKILL_DIR
 from TIYA.llm.tool_schema import build_tool_payloads
@@ -91,7 +93,7 @@ def test_acm_serializes_writes_and_keeps_last_snapshot_on_failure(tmp_path, monk
     asyncio.run(run())
 
 
-def test_acm_uses_latest_committed_revision_and_sends_an_empty_snapshot(tmp_path):
+def test_acm_is_included_in_the_first_message_of_each_new_window(tmp_path):
     async def run():
         manager = AgentACM(tmp_path)
         await manager.set_note("工作约定", "旧内容")
@@ -103,31 +105,41 @@ def test_acm_uses_latest_committed_revision_and_sends_an_empty_snapshot(tmp_path
         )
         assert len(first.prompts) == 1
         assert "# ACM" in str(first) and "旧内容" in str(first)
-        assert prepare_acm_prompt(context, snapshot) is not None
         context.append(first)
         context = Context.from_dict(context.to_dict(), {})
-        assert prepare_acm_prompt(context, snapshot) is None
 
         await manager.set_note("工作约定", "新内容")
-        snapshot = manager.snapshot()
-        update = prepare_acm_prompt(context, snapshot)
-        assert update is not None and "新内容" in update.text
-        assert prepare_acm_prompt(context, snapshot) is not None
-        context.append(update)
-        assert prepare_acm_prompt(context, snapshot) is None
+        context, updated = await compress(context, (), goals, ChatConfig(), acm=manager.snapshot(), attempts=0)
+        assert len(updated.prompts) == 1
+        assert "新内容" in str(updated) and "旧内容" not in str(updated)
+        context.append(updated)
         history = AgentHistoryManager(10)
-        history.user_ask(Prompts(update).to_dict())
+        history.user_ask(updated.to_dict())
         assert _dialog_lines(context, (), tuple(history.history), {}) == []
 
         await manager.set_note("独立承诺", "收到日志后复测。")
-        assert await manager.clear_note() == {"changed": True, "deleted": 2}
+        assert await manager.clear_note() == {"changed": True, "deleted": 2, "markdown": "# ACM\n"}
         assert await manager.read_note() == "# ACM\n"
-        empty = prepare_acm_prompt(context, manager.snapshot())
-        assert empty is not None and "暂无笔记" in empty.text
-        context.append(empty)
-        assert prepare_acm_prompt(context, manager.snapshot()) is None
+        _, empty = await compress(context, (), goals, ChatConfig(), acm=manager.snapshot(), attempts=0)
+        assert len(empty.prompts) == 1 and "暂无笔记" in str(empty)
         assert await AgentACM(tmp_path).read_note() == "# ACM\n"
-        assert await manager.clear_note() == {"changed": False, "deleted": 0}
+        assert await manager.clear_note() == {"changed": False, "deleted": 0, "markdown": "# ACM\n"}
+
+    asyncio.run(run())
+
+
+def test_acm_is_included_in_the_startup_prompt(tmp_path):
+    async def run():
+        manager = AgentACM(tmp_path)
+        await manager.set_note("工作约定", "先核对改动。")
+        agent = BaseAgent.__new__(BaseAgent)
+        agent._acm = manager
+        agent._initiate_prompts = [SimpleNamespace(get_prompt=AsyncMock(return_value="初始化说明"))]
+        agent._skills = SimpleNamespace(list_skills=lambda: [])
+
+        first = await agent._inject_initiate_prompt()
+        assert len(first.prompts) == 1
+        assert "初始化说明" in str(first) and "先核对改动。" in str(first)
 
     asyncio.run(run())
 

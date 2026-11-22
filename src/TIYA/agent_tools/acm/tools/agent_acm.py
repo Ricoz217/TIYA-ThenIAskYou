@@ -7,13 +7,12 @@ import os
 import re
 from dataclasses import dataclass
 from hashlib import sha256
-from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import TypedDict
 
-from TIYA.LLM_connect import Context, Prompts, TextPrompt
+from TIYA.LLM_connect import Context, TextPrompt
 from TIYA.executor import AGENT_EXECUTOR
 from TIYA.llm.usage import estimate
 
@@ -40,6 +39,7 @@ class ACMMutationResult(TypedDict):
 class ACMClearResult(TypedDict):
     changed: bool
     deleted: int
+    markdown: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +103,7 @@ class AgentACM:
     async def clear_note(self) -> ACMClearResult:
         """
         清空当前 Agent 的 ACM 笔记本，一次删除全部条目并保存空笔记本。
-        :return: changed 表示是否发生变更，deleted 是删除的条目数。原本为空时返回 false 和 0。
+        :return: 返回 changed、删除的条目数 deleted 和清空后的完整 markdown。原本为空时 changed 为 false，deleted 为 0，仍返回完整 markdown。
         """
         return await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, self._clear)
 
@@ -146,11 +146,11 @@ class AgentACM:
 
     def _clear(self) -> ACMClearResult:
         with self._write_lock:
-            deleted = len(self._load_locked().notes)
-            if deleted:
-                self._commit_notes({})
+            current = self._load_locked()
+            deleted = len(current.notes)
+            snapshot = self._commit_notes({}) if deleted else current.snapshot
 
-        return {"changed": bool(deleted), "deleted": deleted}
+        return {"changed": bool(deleted), "deleted": deleted, "markdown": snapshot.markdown}
 
     def _commit_notes(self, notes: dict[str, str]) -> ACMSnapshot:
         updated = self._build_notebook(notes)
@@ -169,19 +169,8 @@ class AgentACM:
         return _Notebook(notes, ACMSnapshot(markdown, digest))
 
 
-def prepare_acm_prompt(
-        context: Context,
-        snapshot: ACMSnapshot,
-        pending: Prompts | None = None,
-) -> TextPrompt | None:
-    """为下一次请求准备完整快照，复用本次请求或当前窗口中的最新同一快照。"""
-    for prompt in chain(reversed(pending) if pending else (), reversed(context)):
-        if isinstance(prompt, TextPrompt) and _ACM_DIGEST in prompt.native:
-            if prompt.native[_ACM_DIGEST] == snapshot.digest:
-                return None
-
-            break
-
+def build_acm_prompt(snapshot: ACMSnapshot) -> TextPrompt:
+    """把完整 ACM 快照放入新窗口的初始化消息。"""
     prompt = TextPrompt("user", _prompt_text(snapshot.markdown))
     prompt.native[_ACM_DIGEST] = snapshot.digest
     return prompt

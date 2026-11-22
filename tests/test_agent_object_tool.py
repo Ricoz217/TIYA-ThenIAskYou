@@ -107,6 +107,7 @@ def test_object_method_schema_uses_skill_catalog(tmp_path, monkeypatch):
     result = manager.get_object_method_schema(object_id, "current_page")
     assert result["object_id"] == object_id
     assert result["object_class_name"] == "Session"
+    assert result["object_class_key"] == f"{session_class.__module__}.{session_class.__qualname__}"
     assert result["source_skill_name"] == skill.name
     assert result["source_tool_name"] == "create"
     assert "object_id" in result["message"]

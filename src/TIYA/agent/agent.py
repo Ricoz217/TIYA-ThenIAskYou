@@ -26,7 +26,7 @@ from TIYA.logger import get_logger, BlockHandle
 from TIYA.config import SETTING_CFG, PROMPTS_DIR, BASE_SKILL_DIR
 from TIYA.executor import AGENT_EXECUTOR
 from TIYA.params_validator import validate_tool_arguments
-from TIYA.utils import debug
+from TIYA.utils import debug, timestamp2text
 from TIYA.agent.agent_prompt import AgentPrompt
 from TIYA.agent.agent_structure import (AgentTask, AgentScheTask, AgentTaskQueue, AgentHistoryManager, AgentContext,
                                         AgentHistory, Trigger, AgentScheTaskManage, _ts_done, SubTaskError,
@@ -38,10 +38,10 @@ from TIYA.agent.agent_store import AgentSnapshot, AgentStore
 from TIYA.agent.agent_skill import ObjectToolsMethods, SkillManager
 from TIYA.agent.agent_object_tool import (
     _ObjectExecuteResult, ObjectReturnContract, ObjectToolError, ObjectToolAttributeError,
-    ObjectToolProxyNotFoundError, ObjectToolRegistrationError, ObjectToolReturnTypeError,
+    ObjectToolProxyNotFoundError, ObjectToolRegistrationError, ObjectToolReturnTypeError, object_class_key,
 )
 # from TIYA.agent.web_search import WebSearch
-from TIYA.agent_tools.acm.tools.agent_acm import AgentACM, prepare_acm_prompt
+from TIYA.agent_tools.acm.tools.agent_acm import AgentACM, build_acm_prompt
 from TIYA.agent_tools.basic_ops.tools.runtime import BasicOps, TerminalMode
 from TIYA.agent_tools.basic_ops.tools.shell import ShellSession
 from TIYA.agent_tools.goal.tools.agent_goal import AgentGoalManager
@@ -341,7 +341,14 @@ class BaseAgent:
         if skill_list:
             final_prompt += skill_prompt
 
-        if final_prompt:
+        if self._acm is not None:
+            acm_prompt = build_acm_prompt(self._acm.snapshot())
+            if final_prompt:
+                acm_prompt.text = f"{final_prompt}\n\n{acm_prompt.text}"
+
+            injection.append(acm_prompt)
+
+        elif final_prompt:
             injection.append(TextPrompt("user", final_prompt))
 
         return injection
@@ -1069,6 +1076,22 @@ class BaseAgent:
             f"```json\n{payload}\n```\n\n---\n\n"
         )
 
+    async def system_prefix_prompt(self) -> Prompts | None:
+        """
+        系统自动注入的前置 prompt，默认带时间、目前活跃目标和活跃对象、sub agent。
+        业务可复写以自定义前置prompt
+        :return:
+        """
+        prefix_text = f"# 系统信息\n\n当前时间: {timestamp2text(time.time())}"
+        active_goal = await self._goals.list_active_goals()
+        active_object = self._skills.OBJECT_TOOL.active_object_list()
+        if active_goal:
+            prefix_text += f"\n\n## 当前活跃目标\n\n{json.dumps(active_goal, indent=2, ensure_ascii=False)}\n"
+
+        if active_object:
+            prefix_text += f"\n\n## 当前活跃托管对象\n\n{json.dumps(active_object, ensure_ascii=False, indent=2)}\n"
+
+
     # =========================================================
     # 主入口
     # =========================================================
@@ -1151,12 +1174,9 @@ class BaseAgent:
                 retry += 1
                 try:
                     request_prompts = prompts
-                    if self._acm is not None:
-                        acm = prepare_acm_prompt(
-                            await self.control.get_context(), self._acm.snapshot(), pending=prompts,
-                        )
-                        if acm is not None:
-                            request_prompts = Prompts(prompts, acm)
+                    prefix_prompt = await self.system_prefix_prompt()
+                    if prefix_prompt:
+                        request_prompts = prefix_prompt + request_prompts
 
                     if image_count:
                         request_prompts += image_batch
@@ -2294,6 +2314,7 @@ class BaseAgent:
         response = _ObjectExecuteResult(
             object_id=object_id,
             object_class_name="",
+            object_class_key="",
             source_skill_name="",
             source_tool_name="",
             exceptions=[],
@@ -2398,6 +2419,7 @@ class BaseAgent:
             wrapped = partial(finish, error=f"{type(exc).__name__}: {exc}")
 
         else:
+            response["object_class_key"] = object_class_key(obj_class)
             if inspect.iscoroutinefunction(method):
                 async def wrapped(**kwargs) -> _ObjectExecuteResult:
                     try:
@@ -2431,7 +2453,13 @@ class BaseAgent:
             name=task_name,
             input_params=params,
             call_id=parent_task.call_id,
-            data={"object_id": object_id, "method_name": method_name, "arguments": arguments},
+            data={
+                "object_id": object_id,
+                "method_name": method_name,
+                "arguments": arguments,
+                "source_skill_name": response["source_skill_name"],
+                "object_class_key": response["object_class_key"],
+            },
             retry_limit=1,
             callback=CallbackMode(setting["callback"]),
             is_wait=setting["wait"],

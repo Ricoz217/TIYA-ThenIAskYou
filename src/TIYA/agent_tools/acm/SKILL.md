@@ -32,7 +32,7 @@ ACM 用于保存当前 Agent 在后续对话中仍要遵守的约定和兑现的
 | `set_note` | `key` 是单行标题，`text` 是 Markdown 正文。沿用同名键可更新正文。 | `key`、`changed` 和完整的 `markdown`。 |
 | `delete_note` | `key` 是要删除的笔记标题。 | `key`、`changed` 和完整的 `markdown`。 |
 | `read_note` | 无参数。 | 完整 Markdown。 |
-| `clear_note` | 无参数，删除全部笔记。 | `changed` 和删除条目数 `deleted`。 |
+| `clear_note` | 无参数，删除全部笔记。 | `changed`、删除条目数 `deleted` 和清空后的完整 `markdown`。 |
 
 重复写入相同内容或删除不存在的条目时，`changed` 为 `false`，`markdown` 仍返回整本笔记。
 

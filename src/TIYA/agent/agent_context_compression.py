@@ -17,7 +17,7 @@ from TIYA.agent.agent_context_pin import (
     _PIN_ASSET, _PIN_ASSET_SPANS, PinPolicy, SkillReader, ToolSchemaReader, compose_pin,
 )
 from TIYA.agent.agent_structure import AgentHistory, HistoryType
-from TIYA.agent_tools.acm.tools.agent_acm import _ACM_DIGEST, ACMSnapshot, prepare_acm_prompt
+from TIYA.agent_tools.acm.tools.agent_acm import _ACM_DIGEST, ACMSnapshot, build_acm_prompt
 from TIYA.agent_tools.goal.tools.agent_goal import AgentGoalManager, CLOSED_GOAL_STATUSES, GoalSummaryResult
 from TIYA.logger import get_logger
 
@@ -139,9 +139,7 @@ async def compress(
         first_prompt.append(spine_prompt)
 
     if isinstance(acm, ACMSnapshot):
-        acm_prompt = prepare_acm_prompt(context, acm)
-        if acm_prompt is not None:
-            first_prompt.append(acm_prompt)
+        first_prompt.append(build_acm_prompt(acm))
 
     elif acm:
         first_prompt.append(TextPrompt("user", f"# ACM\n{acm}"))

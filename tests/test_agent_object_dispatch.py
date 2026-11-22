@@ -414,7 +414,8 @@ def test_object_call_defaults_are_local_to_child_task(object_agent, object_id):
 @pytest.mark.parametrize("method", ["title", "fail", "sync_title"])
 def test_existing_handle_response_runs_parent_and_child_without_special_dispatch(object_agent, wait, method):
     async def scenario():
-        agent, _, directory, page, object_id = object_agent
+        agent, manager, directory, page, object_id = object_agent
+        schema = manager.get_object_method_schema(object_id, method)
         directory.settings[method] = {"wait": wait, "callback": "CALL"}
         agent.add_task = AsyncMock(wraps=agent.add_task)
         host = worker_host(agent, AsyncMock())
@@ -437,7 +438,11 @@ def test_existing_handle_response_runs_parent_and_child_without_special_dispatch
             assert child.results["result"]["result"] == expected[method]
             assert child.status is (TaskStatus.EXCEPTION if method == "fail" else TaskStatus.DONE)
             audit_name = f"object:demo.Page.{method}"
-            assert child.to_dict()["function"] == audit_name
+            task_record = child.to_dict()
+            assert task_record["function"] == audit_name
+            assert task_record["data"]["object_class_key"] == schema["object_class_key"]
+            assert task_record["data"]["source_skill_name"] == schema["source_skill_name"]
+            assert child.results["result"]["object_class_key"] == schema["object_class_key"]
             assert child.to_llm()["tool_name"] == audit_name
             assert audit_name not in agent._functions
             assert inspect.iscoroutinefunction(child.function[audit_name]) == (method != "sync_title")

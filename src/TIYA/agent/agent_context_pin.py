@@ -16,12 +16,14 @@ from TIYA.llm.usage import estimate
 ToolKey = tuple[str, str]
 SkillReader = Callable[[str, dict], str]
 ToolSchemaReader = Callable[[str, str], dict | str]
-_AssetKey = tuple[Literal["skill", "tool"], str, str]
-_UsageKey = tuple[str, str | None]
+_MethodKey = tuple[str, str, str]
+_AssetKey = tuple[Literal["skill", "tool"], str, str] | tuple[Literal["method"], str, str, str]
+_UsageKey = ToolKey | _MethodKey | tuple[str, None]
 _BUILTIN_SKILLS = frozenset({"basic_ops"})
 _PIN_ASSET = "tiya_pin_asset"
 _PIN_ASSET_SPANS = "tiya_pin_asset_spans"
 _SKILL_LOADERS = frozenset({"load_skill", "get_skill_content", "load_tools_from_python_file"})
+_OBJECT_SCHEMA_TOOL = ("object_tools", "get_object_method_schema")
 _WRAPPERS_AND_ERRORS = frozenset({
     "run_external_tool", "object_method_executor", "create_task", "#缺失函数", "#参数错误",
 })
@@ -73,12 +75,22 @@ def compose_pin(
                 _add_tool(assets, source_name, tool, read_tool_schema(source_name, tool))
 
     optional: list[tuple[_UsageKey, TextPrompt]] = []
-    for (kind, name, item), prompt in assets.items():
+    for asset, prompt in assets.items():
+        kind, name, item = asset[:3]
         if name in keep_skills or (kind == "tool" and (name, item) in policy.keep_tools):
             first_prompt.append(prompt)
             continue
 
-        usage_key = (name, None if kind == "skill" else item)
+        usage_key: _UsageKey
+        if asset[0] == "method":
+            usage_key = (name, item, asset[3])
+
+        elif kind == "skill":
+            usage_key = (name, None)
+
+        else:
+            usage_key = (name, item)
+
         if usage[usage_key]:
             optional.append((usage_key, prompt))
 
@@ -112,9 +124,23 @@ def _collect(
         for event in task_events
         if event.event_data.get("function") not in _WRAPPERS_AND_ERRORS
     }
+    method_calls = {
+        call_id: method
+        for event in task_events
+        if (call_id := event.event_data.get("call_id")) and (method := _method_task_key(event.event_data))
+    }
+    schema_tool_name = "/".join(_OBJECT_SCHEMA_TOOL)
+    method_lookups = {
+        event.event_data.get("call_id"): event.event_data.get("results", {}).get("result")
+        for event in history
+        if event.event_type is HistoryType.TASK_DONE
+        and event.event_data.get("status") == "DONE"
+        and tool_names.get(event.event_data.get("function")) == schema_tool_name
+    }
 
-    def record_usage(key: ToolKey, order: int) -> None:
-        for usage_key in (key, (key[0], None)):
+    def record_usage(key: _UsageKey, order: int) -> None:
+        skill_key = (key[0], None)
+        for usage_key in (key,) if key == skill_key else (key, skill_key):
             usage[usage_key] += 1
             last_used[usage_key] = max(order, last_used.get(usage_key, 0))
 
@@ -143,13 +169,21 @@ def _collect(
                 _collect_skill_load(assets, key[1], args.get("arguments"), result)
                 continue
 
-        if prompt.function_name == "object_method_executor":
-            object_id = args.get("object_id")
-            parts = object_id.split(":", 3) if isinstance(object_id, str) else []
-            if len(parts) == 4 and parts[0] == "obj":
-                key = (parts[1], parts[2])
+        if prompt.function_name == "run_external_tool" and key == _OBJECT_SCHEMA_TOOL:
+            lookup_result = result if response is not None else method_lookups.get(prompt.call_id)
+            _add_method(assets, args.get("arguments"), lookup_result)
 
-        if prompt.function_name not in {"run_external_tool", "object_method_executor"} or not key:
+        usage_key: _UsageKey | None
+        if prompt.function_name == "object_method_executor":
+            usage_key = method_calls.get(prompt.call_id) or _method_response_key(args, result)
+
+        elif prompt.function_name == "run_external_tool":
+            usage_key = key
+
+        else:
+            continue
+
+        if usage_key is None:
             continue
 
         if prompt.call_id not in dispatched and (
@@ -157,12 +191,16 @@ def _collect(
         ):
             continue
 
-        record_usage(key, int(prompt.id))
+        record_usage(usage_key, int(prompt.id))
         counted_calls.add(prompt.call_id)
 
     for event in task_events:
         data = event.event_data
         if data.get("call_id") in counted_calls:
+            continue
+
+        if method := _method_task_key(data):
+            record_usage(method, int(event.id))
             continue
 
         source, _, tool = tool_names.get(data.get("function"), "").partition("/")
@@ -184,10 +222,12 @@ def _restore_assets(assets: dict[_AssetKey, TextPrompt], prompt: TextPrompt) -> 
 
 
 def _asset_key(value: object) -> _AssetKey | None:
-    if isinstance(value, list) and len(value) == 3:
-        kind, source, item = value
-        if kind in ("skill", "tool") and isinstance(source, str) and isinstance(item, str):
-            return kind, source, item
+    if isinstance(value, list):
+        match value:
+            case [("skill" | "tool") as kind, str(source), str(item)]:
+                return kind, source, item
+            case ["method", str(source), str(class_key), str(method)]:
+                return "method", source, class_key, method
 
     return None
 
@@ -225,6 +265,40 @@ def _tool_key(data: dict) -> ToolKey | None:
     return None
 
 
+def _method_key(data: dict, method: object) -> _MethodKey | None:
+    source = data.get("source_skill_name")
+    class_key = data.get("object_class_key")
+    if (
+            isinstance(source, str) and source and isinstance(class_key, str) and class_key
+            and isinstance(method, str) and method
+    ):
+        return source, class_key, method
+
+    return None
+
+
+def _method_task_key(task: dict) -> _MethodKey | None:
+    data = task.get("data")
+    function = task.get("function")
+    if isinstance(data, dict) and isinstance(function, str) and function.startswith("object:"):
+        return _method_key(data, data.get("method_name"))
+
+    return None
+
+
+def _method_response_key(args: dict, result: object) -> _UsageKey | None:
+    object_id = args.get("object_id")
+    if not object_id or not isinstance(result, dict) or result.get("object_id") != object_id:
+        return None
+
+    # 旧响应缺少完整类标识，仍可统计来源 SKILL 的使用次数。
+    source = result.get("source_skill_name")
+    if "object_class_key" not in result and result.get("object_class_name") and isinstance(source, str) and source:
+        return source, None
+
+    return _method_key(result, args.get("method_name"))
+
+
 def _add_skill(assets: dict[_AssetKey, TextPrompt], skill: str, selection: str, content: object) -> None:
     if not isinstance(content, str) or not content.strip() or content.startswith("标题树有误:"):
         return
@@ -246,6 +320,28 @@ def _add_tool(assets: dict[_AssetKey, TextPrompt], source: str, tool: str, schem
     if isinstance(schema, dict) and _tool_key(schema) == (source, tool) and isinstance(schema.get("parameters"), dict):
         text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
         _add_asset(assets, ("tool", source, tool), f"# PIN · 工具格式 {source}/{tool}\n{text}")
+
+
+def _add_method(assets: dict[_AssetKey, TextPrompt], args: object, result: object) -> None:
+    if not isinstance(args, dict) or not isinstance(result, dict):
+        return
+
+    object_id = args.get("object_id")
+    if not object_id or result.get("object_id") != object_id:
+        return
+
+    key = _method_key(result, args.get("method_name"))
+    schema = result.get("schema")
+    if key is None or not isinstance(schema, dict) or not isinstance(schema.get("parameters"), dict):
+        return
+
+    source, class_key, method = key
+    if schema.get("name") != method:
+        return
+
+    text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    title = f"# PIN · 对象方法格式 {source}/{class_key}.{method}"
+    _add_asset(assets, ("method", source, class_key, method), f"{title}\n{text}")
 
 
 def _add_asset(assets: dict[_AssetKey, TextPrompt], key: _AssetKey, text: str) -> None:
