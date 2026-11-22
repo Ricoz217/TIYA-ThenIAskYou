@@ -16,10 +16,19 @@ if TYPE_CHECKING:
 
 _log = get_logger()
 task_goal_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("task_goal_id", default=None)
+_NON_RETRYABLE_ERRORS = (
+    TypeError, ValueError, KeyError, PermissionError, FileExistsError, NotImplementedError,
+)
+
 
 class RetryLimitError(Exception):
     """任务重试超出限制"""
     pass
+
+
+def should_retry_task(task: AgentTask, error: Exception) -> bool:
+    """根据异常和任务当前的尝试上限决定是否重试。"""
+    return task.attempt < task.retry_limit and not isinstance(error, _NON_RETRYABLE_ERRORS)
 
 
 class Worker:
@@ -77,8 +86,8 @@ class Worker:
                         result = await asyncio.wait_for(loop.run_in_executor(AGENT_EXECUTOR, ctx.run, warp_function),
                                                         timeout=timeout)
 
-                except asyncio.TimeoutError:
-                    if task.retry_limit > 0 and task.attempt < task.retry_limit:
+                except asyncio.TimeoutError as E:
+                    if should_retry_task(task, E):
                         task.set_ready()
                         await self._host.manager.add(task)
 
@@ -96,7 +105,7 @@ class Worker:
                 except Exception as E:
                     _log.error(E)
                     _log.debug(traceback.format_exc())
-                    if task.retry_limit > 0 and task.attempt < task.retry_limit:
+                    if should_retry_task(task, E):
                         task.set_exception(E)
                         task.set_ready()
                         await self._host.manager.add(task)

@@ -1,11 +1,13 @@
 """消息签名只从对象接口读取，容器复用成员缓存，不探测原位写入。"""
 
 import copy
+import json
+from enum import IntEnum, StrEnum
 
 import pytest
 
 from TIYA.llm import model
-from TIYA.llm.model import Context, Prompts, SystemPrompt, TextPrompt, ToolCall, ToolInput
+from TIYA.llm.model import Context, Prompts, SystemPrompt, TextPrompt, ToolCall, ToolInput, ToolResponse
 from TIYA.llm.provider.base import Result
 from TIYA.llm.provider.common import attach_native, native_items
 
@@ -119,6 +121,20 @@ def test_signature_cache_is_not_serialized_and_native_survives_archive():
     assert restored.signature == expected
     restored_answer = restored.message[0]
     assert native_items(restored_answer, "responses_api", "scope", {restored_answer.id: restored_answer})
+
+
+def test_tool_response_signature_uses_json_values_for_scalar_enums():
+    class Status(StrEnum):
+        DONE = "DONE"
+
+    class StatusCode(IntEnum):
+        OK = 200
+
+    response = ToolResponse("tool", "call", {"result": [{"status": Status.DONE, "code": StatusCode.OK}]})
+    restored = ToolResponse.from_dict(json.loads(json.dumps(response.to_dict())))
+
+    assert restored.response == {"result": [{"status": "DONE", "code": 200}]}
+    assert response.signature == restored.signature
 
 
 @pytest.mark.parametrize("clone", [copy.copy, copy.deepcopy])

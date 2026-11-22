@@ -113,6 +113,85 @@ def worker_host(agent, callback):
     return host
 
 
+@pytest.mark.parametrize(("error_type", "expected_attempts"), [
+    (TypeError, 1), (ValueError, 1), (KeyError, 1),
+    (PermissionError, 1), (FileExistsError, 1), (NotImplementedError, 1),
+    (ConnectionError, 2),
+])
+def test_worker_retries_only_retryable_failures(object_agent, error_type, expected_attempts):
+    async def scenario():
+        agent, _, _, _, _ = object_agent
+        calls = 0
+
+        async def tool():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise error_type("first attempt failed")
+
+            return "done"
+
+        callback = AsyncMock()
+        host = worker_host(agent, callback)
+        worker = runtime_module.Worker(host)
+        task = AgentTask(function={"tool": tool}, retry_limit=3)
+        try:
+            await agent._task_queue.add(task)
+            await asyncio.wait_for(task.event.wait(), timeout=2)
+            await asyncio.sleep(0)
+            assert calls == task.attempt == expected_attempts
+            assert task.status is (TaskStatus.DONE if expected_attempts > 1 else TaskStatus.EXCEPTION)
+            callback.assert_awaited_once()
+
+        finally:
+            await worker.kill(join=False)
+            await worker.running_loop
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("error_type", "status", "message"), [
+    (RuntimeError, TaskStatus.EXCEPTION, "执行异常"),
+    (TimeoutError, TaskStatus.TIMEOUT, "执行超时"),
+])
+def test_external_tool_parent_does_not_redispatch_a_failed_child(object_agent, error_type, status, message):
+    async def scenario():
+        agent, _, _, _, _ = object_agent
+        calls = 0
+
+        async def failing_tool():
+            nonlocal calls
+            calls += 1
+            raise error_type("child failed")
+
+        agent._functions.update(run_external_tool=agent.run_external_tool, failing_tool=failing_tool)
+        agent._skills.skills = {}
+        agent._skills.tools_default_setting = {"demo": {"failing_tool": {"wait": True}}}
+        agent.functions_default_setting["run_external_tool"] = {"wait": True, "callback": "EXCEPTION"}
+        host = worker_host(agent, AsyncMock())
+        workers = [runtime_module.Worker(host), runtime_module.Worker(host)]
+        host.workers.extend(workers)
+        try:
+            await asyncio.wait_for(agent.handle_response(Prompts(ToolCall(
+                "run_external_tool", "call", {"source_name": "demo", "tool_name": "failing_tool"},
+            ))), timeout=2)
+            tasks = list(agent._get_task_lookup().values())
+            parent = next(task for task in tasks if "run_external_tool" in task.function)
+            children = [task for task in tasks if "failing_tool" in task.function]
+            assert parent.attempt == 1
+            assert len(children) == 1
+            assert children[0].status is status
+            assert calls == children[0].attempt == 3
+            assert message in str(parent.exceptions[-1])
+
+        finally:
+            for worker in workers:
+                await worker.kill(join=False)
+                await worker.running_loop
+
+    asyncio.run(scenario())
+
+
 def test_only_object_executor_is_added_to_direct_tools(object_agent):
     agent, _, _, _, _ = object_agent
     agent.tools = {}

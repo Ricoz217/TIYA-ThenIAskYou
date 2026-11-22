@@ -9,6 +9,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 from collections import deque
 from pathlib import Path
 from typing import Awaitable, Callable, Literal, Protocol, TypedDict
@@ -61,6 +62,22 @@ class ShellCloseResult(TypedDict):
 
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_WINDOWS_POWERSHELL_LAUNCHER = """\
+import ctypes
+import os
+import subprocess
+import sys
+
+# Wait until TIYA has assigned this launcher to the shell's job object.
+if os.read(0, 1) != b"\\n":
+    sys.exit(1)
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+if not kernel32.SetConsoleCP(65001) or not kernel32.SetConsoleOutputCP(65001):
+    raise ctypes.WinError(ctypes.get_last_error())
+
+sys.exit(subprocess.call(sys.argv[1:]))
+"""
 _DOCKER_IMAGE = "bash:5.2"
 _DOCKER_READY = "TIYA_SANDBOX_READY"
 _DOCKER_LEASE_SECONDS = 120
@@ -324,14 +341,27 @@ class ShellSession:
             if not executable:
                 raise RuntimeError("找不到 PowerShell")
 
-            argv = [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"]
+            # 直接启动解释器，避免 Windows 虚拟环境的重定向进程先派生子进程。
+            argv = [
+                sys._base_executable, "-I", "-S", "-c", _WINDOWS_POWERSHELL_LAUNCHER,
+                executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-",
+            ]
 
         else:
             argv = ["bash", "--noprofile", "--norc"]
 
-        process_options = {"start_new_session": True} if os.name == "posix" else {
-            "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP,
-        }
+        if powershell:
+            # 代码页由控制台共享，单独分配控制台才能只影响这个 Shell。
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = subprocess.SW_HIDE
+            process_options = {"creationflags": subprocess.CREATE_NEW_CONSOLE, "startupinfo": startupinfo}
+
+        else:
+            process_options = {"start_new_session": True} if os.name == "posix" else {
+                "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP,
+            }
+
         process = await asyncio.create_subprocess_exec(
             *argv, cwd=cwd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, **process_options,
@@ -345,8 +375,7 @@ class ShellSession:
         ]
         if powershell:
             ready = (
-                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
-                "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); "
+                "\n"  # 首字节唤醒启动器，后面的命令由 PowerShell 读取。
                 f"Write-Output '{session._marker}'\n"
             )
 
@@ -476,12 +505,15 @@ class ShellSession:
     async def write_stdin(self, text: str, newline: bool = True) -> ShellWriteResult:
         """
         写入当前 Shell 的 stdin，默认追加换行执行命令。
-        :param text: 写入的文本。
+        :param text: 写入的文本，不能包含 Ctrl+C 控制字符。
         :param newline: 是否在文本末尾追加换行。
         :return: 会话引用 ID 和实际写入的字节数。返回结果不代表 stdout，需要通过 read_output 获取输出。
         """
         if not self._allowed():
             raise PermissionError("终端权限已撤销")
+
+        if "\x03" in text:
+            raise ValueError("write_stdin 不支持发送 Ctrl+C，关闭会话请使用 close()")
 
         data = (text + ("\n" if newline else "")).encode("utf-8")
         if len(data) > 64 * 1024:

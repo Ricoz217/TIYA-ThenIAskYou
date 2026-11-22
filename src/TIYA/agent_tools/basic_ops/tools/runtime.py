@@ -9,6 +9,7 @@ import shutil
 import stat
 import time
 from base64 import b64decode
+from codecs import BOM_UTF8, getincrementaldecoder
 from dataclasses import dataclass
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -360,7 +361,7 @@ class BasicOps:
 
     def read_file(self, path: str, start_line: int = 1, max_lines: int = 100) -> FileRead:
         """
-        读取工作区下的指定的 UTF-8 文本文件，单次响应最多 16 KiB 文本。
+        读取工作区内的 UTF-8 文本，忽略文件开头的 BOM，单次最多返回 16 KiB 文本。
         :param path: 文件相对路径，工作区根目录为 `.`。
         :param start_line: 从该行读取，第一行为 1。
         :param max_lines: 最大返回行数，1 到 500。
@@ -370,6 +371,7 @@ class BasicOps:
             raise ValueError("start_line 必须为正数，max_lines 必须在 1 到 500 之间")
 
         target = self._workspace.path(path)
+        relative_path = target.relative_to(self._workspace.root).as_posix()
         lines: list[FileLine] = []
         remaining = self._READ_LIMIT
         truncated = False
@@ -379,23 +381,42 @@ class BasicOps:
                 if not line:
                     break
 
-                if len(line) > self._TEXT_LIMIT or (number >= start_line and len(line) > remaining):
-                    if number >= start_line and remaining:
-                        text = line[:remaining].decode("utf-8", errors="ignore").rstrip("\r\n")
-                        lines.append({"line": number, "text": text})
+                line_too_long = len(line) > self._TEXT_LIMIT
+                if number < start_line:
+                    if line_too_long:
+                        truncated = True
+                        break
 
-                    truncated = True
+                    continue
+
+                if number == 1:
+                    line = line.removeprefix(BOM_UTF8)
+
+                truncated = line_too_long or len(line) > remaining
+                if truncated and not remaining:
                     break
 
-                if number >= start_line:
-                    lines.append({"line": number, "text": line.decode("utf-8").rstrip("\r\n")})
-                    remaining -= len(line)
+                try:
+                    if truncated:
+                        # 截断可能切在一个 UTF-8 字符中间，仍要检查前面完整的字节。
+                        text = getincrementaldecoder("utf-8")().decode(line[:remaining], final=False)
+                    else:
+                        text = line.decode("utf-8")
+
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"无法按 UTF-8 读取「{relative_path}」第 {number} 行，请检查文件编码") from exc
+
+                lines.append({"line": number, "text": text.rstrip("\r\n")})
+                if truncated:
+                    break
+
+                remaining -= len(line)
 
             else:
                 truncated = bool(stream.read(1))
 
         return {
-            "path": target.relative_to(self._workspace.root).as_posix(),
+            "path": relative_path,
             "lines": lines,
             "truncated": truncated,
         }
@@ -421,6 +442,7 @@ class BasicOps:
     def edit_file(self, path: str, patch: str) -> str:
         """
         按行号对现有文件应用 unified diff。旧行和上下文全部匹配后才写入文件。
+        UTF-8 BOM 不参与匹配，写回时保留原文件的 BOM。
         文件必须存在，否则抛出异常
         :param path: 文件相对路径，工作区根目录为 `.`。
         :param patch: 传入一个或多个补丁段，从 @@ 开始，省略文件头和代码围栏。
@@ -441,7 +463,10 @@ class BasicOps:
             if len(data) > self._TEXT_LIMIT:
                 raise ValueError("文本文件超过 1 MiB")
 
-            edited = self._apply_diff(data.decode("utf-8"), patch)
+            edited = self._apply_diff(data.decode("utf-8-sig"), patch)
+            if data.startswith(BOM_UTF8):
+                edited = "\ufeff" + edited
+
             return self.write_file(str(target), edited, overwrite=True)
 
     def delete_file(self, path: str, directory_mode: bool = False) -> str:
@@ -555,7 +580,7 @@ class BasicOps:
         :param path: 文件相对路径，工作区根目录为 `.`。
         :param overwrite: 保存到工作区时是否允许覆盖同名文件。
         :param to_cache: 为 True 时直接存入 file_cache，返回 hash_name，并且不会在工作区下创建文件。
-        :return: 操作结果字典
+        :return: 成功时返回下载信息，失败时抛出携带结果字典的异常。
         """
         result = DownloadResult(
             success=False,
@@ -592,6 +617,14 @@ class BasicOps:
             ):
                 result["status_code"] = response.status_code
                 response.raise_for_status()
+                try:
+                    declared_size = int(response.headers.get("Content-Length", ""))
+                except ValueError:
+                    declared_size = 0
+
+                if declared_size > self._DOWNLOAD_LIMIT:
+                    raise ValueError("服务器声明的文件大小超过 64 MiB")
+
                 for chunk in response.iter_bytes():
                     if time.monotonic() > deadline:
                         raise TimeoutError("下载超过 120 秒")
@@ -605,38 +638,48 @@ class BasicOps:
                 if buffer is not None:
                     cache_data = buffer.getvalue()
 
-        except httpx.InvalidURL:
+        except httpx.InvalidURL as exc:
             result["message"] = "需要不含凭据的 HTTP(S) URL"
+            raise ValueError(result) from exc
 
         except httpx.HTTPStatusError as exc:
-            result["message"] = f"下载失败，服务器返回 HTTP {exc.response.status_code}"
+            status = exc.response.status_code
+            result["message"] = f"下载失败，服务器返回 HTTP {status}"
+            if status in (408, 429) or exc.response.is_server_error:
+                raise RuntimeError(result) from exc
 
-        except httpx.TimeoutException:
+            raise ValueError(result) from exc
+
+        except httpx.TimeoutException as exc:
             result["message"] = "下载请求超时"
+            raise RuntimeError(result) from exc
 
         except httpx.RequestError as exc:
             result["message"] = f"下载请求失败（{type(exc).__name__}）"
+            raise RuntimeError(result) from exc
 
         except (OSError, RuntimeError, ValueError) as exc:
             result["message"] = f"下载失败（{type(exc).__name__}）：{exc}"
+            if isinstance(exc, (ValueError, PermissionError, FileExistsError, IsADirectoryError, NotADirectoryError)):
+                raise ValueError(result) from exc
 
+            raise RuntimeError(result) from exc
+
+        if cache_data is not None:
+            try:
+                result["hash_name"] = add_file(cache_data)
+            except Exception as exc:
+                result["message"] = f"写入 file_cache 失败（{type(exc).__name__}）"
+                raise RuntimeError(result) from exc
+
+            result["message"] = "文件已下载并存入 file_cache"
         else:
-            if cache_data is not None:
-                try:
-                    result["hash_name"] = add_file(cache_data)
-                except Exception as exc:
-                    result["message"] = f"写入 file_cache 失败（{type(exc).__name__}）"
-                    return result
+            assert target is not None
+            result["path"] = target.relative_to(self._workspace.root).as_posix()
+            result["message"] = "文件已下载到工作区"
 
-                result["message"] = "文件已下载并存入 file_cache"
-            else:
-                assert target is not None
-                result["path"] = target.relative_to(self._workspace.root).as_posix()
-                result["message"] = "文件已下载到工作区"
-
-            result["size"] = size
-            result["success"] = True
-
+        result["size"] = size
+        result["success"] = True
         return result
 
     async def open_shell(

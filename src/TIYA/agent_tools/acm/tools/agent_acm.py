@@ -169,9 +169,9 @@ class AgentACM:
         return _Notebook(notes, ACMSnapshot(markdown, digest))
 
 
-def build_acm_prompt(snapshot: ACMSnapshot) -> TextPrompt:
+def build_acm_prompt(snapshot: ACMSnapshot, *, heading: str = _HEADER) -> TextPrompt:
     """把完整 ACM 快照放入新窗口的初始化消息。"""
-    prompt = TextPrompt("user", _prompt_text(snapshot.markdown))
+    prompt = TextPrompt("user", _prompt_text(snapshot.markdown).replace(_HEADER, heading, 1))
     prompt.native[_ACM_DIGEST] = snapshot.digest
     return prompt
 

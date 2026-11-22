@@ -1,7 +1,6 @@
 from __future__ import annotations
 import asyncio
 import copy
-import datetime
 import inspect
 import hashlib
 import time
@@ -13,7 +12,7 @@ from typing import Any, Callable, overload, Literal
 from uuid import uuid4
 
 from TIYA.time_id import next_time_id
-from TIYA.utils import fingerprint
+from TIYA.utils import fingerprint, timestamp2text
 from TIYA.file_cache import add_file_async, get_file_path_async
 from .legacy_media import (
     _IMAGE_NAME_MAPPING,
@@ -35,6 +34,10 @@ def stable(value: object) -> dict | list | object:
 
     只构造用于比较的数据，不执行 Prompt.to_dict() 或图片文件操作。
     """
+    # StrEnum 和 IntEnum 在 JSON 中按字符串或数字处理。
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+
     if isinstance(value, bytes):
         return {"sha256": hashlib.sha256(value).hexdigest()}
 
@@ -142,8 +145,7 @@ class BasePrompt:
             return False
 
     def __str__(self):
-        dt = datetime.datetime.fromtimestamp(float(self.time))
-        output = f"[{self.role}] {dt:%Y-%m-%d %H:%M:%S}: "
+        output = f"[{self.role}] {timestamp2text(float(self.time))}: "
         return output
 
     def __add__(self, other):

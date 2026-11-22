@@ -1,27 +1,25 @@
-"""按当前 Context 的加载结果和调用频率组装 PIN。"""
+"""收集当前窗口要保留的 SKILL 正文及调用格式。"""
 
 from __future__ import annotations
 
 import json
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Literal
+from copy import deepcopy
+from dataclasses import dataclass, field
 
-from TIYA.LLM_connect import Context, Prompts, TextPrompt, ToolCall, ToolResponse
+from TIYA.LLM_connect import Context, TextPrompt, ToolCall, ToolResponse
 from TIYA.agent.agent_structure import AgentHistory, HistoryType
-from TIYA.llm.usage import estimate
+from TIYA.markdown_heading_tree import parse_markdown_to_nested_dict
 
 
 ToolKey = tuple[str, str]
 SkillReader = Callable[[str, dict], str]
 ToolSchemaReader = Callable[[str, str], dict | str]
-_MethodKey = tuple[str, str, str]
-_AssetKey = tuple[Literal["skill", "tool"], str, str] | tuple[Literal["method"], str, str, str]
-_UsageKey = ToolKey | _MethodKey | tuple[str, None]
 _BUILTIN_SKILLS = frozenset({"basic_ops"})
+_PIN_CONTENT = "tiya_pin_content"
 _PIN_ASSET = "tiya_pin_asset"
 _PIN_ASSET_SPANS = "tiya_pin_asset_spans"
+_PIN_SECTIONS = frozenset({"skill_content", "tool_schema", "object_tool_schema"})
 _SKILL_LOADERS = frozenset({"load_skill", "get_skill_content", "load_tools_from_python_file"})
 _OBJECT_SCHEMA_TOOL = ("object_tools", "get_object_method_schema")
 _WRAPPERS_AND_ERRORS = frozenset({
@@ -31,91 +29,111 @@ _WRAPPERS_AND_ERRORS = frozenset({
 
 @dataclass(frozen=True, slots=True)
 class PinPolicy:
-    """必留 SKILL、必留外部工具键和可卸载内容的 token 预算。"""
+    """固定保留的 SKILL 和外部工具。"""
 
     keep_skills: frozenset[str] = frozenset()
     keep_tools: frozenset[ToolKey] = frozenset()
-    optional_token_budget: int = 20480
 
 
-def compose_pin(
+@dataclass(slots=True)
+class PinContent:
+    """换窗模板的数据。SKILL 正文按标题嵌套，schema 保留原始字段和类型。"""
+
+    skill_content: dict[str, dict] = field(default_factory=dict)
+    tool_schema: dict[str, dict[str, dict]] = field(default_factory=dict)
+    object_tool_schema: dict[str, dict[str, dict[str, dict]]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class _ObjectMethod:
+    skill_name: str
+    class_key: str
+    name: str
+
+
+@dataclass(slots=True)
+class _PinUsage:
+    skills: set[str] = field(default_factory=set)
+    tools: dict[str, set[str]] = field(default_factory=dict)
+    methods: dict[str, dict[str, set[str]]] = field(default_factory=dict)
+
+    def use_tool(self, skill_name: str, tool_name: str) -> None:
+        self.skills.add(skill_name)
+        self.tools.setdefault(skill_name, set()).add(tool_name)
+
+    def use_method(self, method: _ObjectMethod) -> None:
+        self.skills.add(method.skill_name)
+        classes = self.methods.setdefault(method.skill_name, {})
+        classes.setdefault(method.class_key, set()).add(method.name)
+
+
+def collect_pin_content(
         source: Context,
         *,
         history: Sequence[AgentHistory] = (),
+        previous: PinContent | None = None,
         policy: PinPolicy = PinPolicy(),
         read_skill: SkillReader | None = None,
         read_tool_schema: ToolSchemaReader | None = None,
         tool_names: Mapping[str, str] | None = None,
-        extra: str = "",
-) -> tuple[Context, Prompts]:
-    """生成新窗口和待提交的 PIN 正文。系统提示词和原生工具入口直接进入窗口。"""
-    context = Context()
-    context.append(source.system)
-    context.append(source.tools)
-    first_prompt = Prompts()
-    if extra:
-        first_prompt.append(TextPrompt("user", f"# PIN\n{extra}"))
+) -> PinContent:
+    """合并已加载条目，返回独立的数据供换窗模板读取。
 
-    assets, usage, last_used = _collect(source, history, tool_names or {})
+    保留固定项和当前窗口用过的条目。固定 SKILL 优先读取当前注册的完整正文。
+    """
+    content, usage = _collect(source, history, tool_names or {}, previous)
     keep_skills = _BUILTIN_SKILLS | policy.keep_skills
-    for skill in sorted(keep_skills):
-        key: _AssetKey = ("skill", skill, "{}")
-        if key not in assets and read_skill is not None:
+    if read_skill is not None:
+        for skill_name in sorted(keep_skills):
             try:
-                content = read_skill(skill, {})
+                markdown = read_skill(skill_name, {})
 
             except KeyError:
                 continue
 
-            _add_skill(assets, skill, "{}", content)
+            _add_skill(content, skill_name, markdown, whole=True)
 
     if read_tool_schema is not None:
-        for source_name, tool in sorted(policy.keep_tools):
-            if ("tool", source_name, tool) not in assets:
-                _add_tool(assets, source_name, tool, read_tool_schema(source_name, tool))
+        for source_name, tool_name in sorted(policy.keep_tools):
+            if tool_name not in content.tool_schema.get(source_name, {}):
+                _add_tool(content, source_name, tool_name, read_tool_schema(source_name, tool_name))
 
-    optional: list[tuple[_UsageKey, TextPrompt]] = []
-    for asset, prompt in assets.items():
-        kind, name, item = asset[:3]
-        if name in keep_skills or (kind == "tool" and (name, item) in policy.keep_tools):
-            first_prompt.append(prompt)
+    retained = PinContent(skill_content={
+        name: tree for name, tree in content.skill_content.items()
+        if name in keep_skills or name in usage.skills
+    })
+    for name, tools in content.tool_schema.items():
+        used_tools = usage.tools.get(name, set())
+        kept = {
+            tool_name: schema for tool_name, schema in tools.items()
+            if name in keep_skills or tool_name in used_tools or (name, tool_name) in policy.keep_tools
+        }
+        if kept:
+            retained.tool_schema[name] = kept
+
+    for name, classes in content.object_tool_schema.items():
+        if name in keep_skills:
+            retained.object_tool_schema[name] = classes
             continue
 
-        usage_key: _UsageKey
-        if asset[0] == "method":
-            usage_key = (name, item, asset[3])
+        used_classes = usage.methods.get(name, {})
+        for class_key, methods in classes.items():
+            used_methods = used_classes.get(class_key, set())
+            kept = {method: schema for method, schema in methods.items() if method in used_methods}
+            if kept:
+                retained.object_tool_schema.setdefault(name, {})[class_key] = kept
 
-        elif kind == "skill":
-            usage_key = (name, None)
-
-        else:
-            usage_key = (name, item)
-
-        if usage[usage_key]:
-            optional.append((usage_key, prompt))
-
-    optional.sort(key=lambda item: (usage[item[0]], last_used[item[0]]), reverse=True)
-    remaining = max(policy.optional_token_budget, 0)
-    for _, prompt in optional:
-        if not remaining:
-            break
-
-        cost = estimate(Context(prompt))["input"]
-        if cost <= remaining:
-            first_prompt.append(prompt)
-            remaining -= cost
-
-    return context, first_prompt
+    return retained
 
 
 def _collect(
         context: Context,
         history: Sequence[AgentHistory],
         tool_names: Mapping[str, str],
-) -> tuple[dict[_AssetKey, TextPrompt], Counter[_UsageKey], dict[_UsageKey, int]]:
-    assets: dict[_AssetKey, TextPrompt] = {}
-    usage: Counter[_UsageKey] = Counter()
-    last_used: dict[_UsageKey, int] = {}
+        previous: PinContent | None,
+) -> tuple[PinContent, _PinUsage]:
+    content = deepcopy(previous) if previous is not None else PinContent()
+    usage = _PinUsage()
     responses = {prompt.call_id: prompt for prompt in context if isinstance(prompt, ToolResponse)}
     task_events = [event for event in history if event.event_type is HistoryType.TASK_CREATE]
     task_calls = {event.event_data.get("call_id") for event in task_events}
@@ -127,7 +145,7 @@ def _collect(
     method_calls = {
         call_id: method
         for event in task_events
-        if (call_id := event.event_data.get("call_id")) and (method := _method_task_key(event.event_data))
+        if (call_id := event.event_data.get("call_id")) and (method := _task_method(event.event_data))
     }
     schema_tool_name = "/".join(_OBJECT_SCHEMA_TOOL)
     method_lookups = {
@@ -138,17 +156,12 @@ def _collect(
         and tool_names.get(event.event_data.get("function")) == schema_tool_name
     }
 
-    def record_usage(key: _UsageKey, order: int) -> None:
-        skill_key = (key[0], None)
-        for usage_key in (key,) if key == skill_key else (key, skill_key):
-            usage[usage_key] += 1
-            last_used[usage_key] = max(order, last_used.get(usage_key, 0))
-
     seen_calls = set()
     counted_calls = set()
     for prompt in context:
         if isinstance(prompt, TextPrompt):
-            _restore_assets(assets, prompt)
+            if previous is None:
+                _restore_content(content, prompt)
 
             continue
 
@@ -161,37 +174,37 @@ def _collect(
         args = prompt.arguments
         key = _tool_key(args)
         if prompt.function_name == "load_external_tool" and key:
-            _add_tool(assets, *key, result)
+            _add_tool(content, *key, result)
             continue
 
         if prompt.function_name == "run_external_tool" and key and key[0] == "skill_installer":
             if key[1] in _SKILL_LOADERS:
-                _collect_skill_load(assets, key[1], args.get("arguments"), result)
+                _collect_skill_load(content, key[1], args.get("arguments"), result)
                 continue
 
         if prompt.function_name == "run_external_tool" and key == _OBJECT_SCHEMA_TOOL:
             lookup_result = result if response is not None else method_lookups.get(prompt.call_id)
-            _add_method(assets, args.get("arguments"), lookup_result)
-
-        usage_key: _UsageKey | None
-        if prompt.function_name == "object_method_executor":
-            usage_key = method_calls.get(prompt.call_id) or _method_response_key(args, result)
-
-        elif prompt.function_name == "run_external_tool":
-            usage_key = key
-
-        else:
-            continue
-
-        if usage_key is None:
-            continue
+            _add_method(content, args.get("arguments"), lookup_result)
 
         if prompt.call_id not in dispatched and (
                 prompt.call_id in task_calls or response is None or response.function_name in {"#缺失函数", "#参数错误"}
         ):
             continue
 
-        record_usage(usage_key, int(prompt.id))
+        if prompt.function_name == "object_method_executor":
+            method = method_calls.get(prompt.call_id)
+            if method:
+                usage.use_method(method)
+
+            elif not _record_method_response(usage, args, result):
+                continue
+
+        elif prompt.function_name == "run_external_tool" and key:
+            usage.use_tool(*key)
+
+        else:
+            continue
+
         counted_calls.add(prompt.call_id)
 
     for event in task_events:
@@ -199,41 +212,67 @@ def _collect(
         if data.get("call_id") in counted_calls:
             continue
 
-        if method := _method_task_key(data):
-            record_usage(method, int(event.id))
+        if method := _task_method(data):
+            usage.use_method(method)
             continue
 
         source, _, tool = tool_names.get(data.get("function"), "").partition("/")
         if source and tool and not (source == "skill_installer" and tool in _SKILL_LOADERS):
-            record_usage((source, tool), int(event.id))
+            usage.use_tool(source, tool)
 
-    return assets, usage, last_used
+    return content, usage
 
 
-def _restore_assets(assets: dict[_AssetKey, TextPrompt], prompt: TextPrompt) -> None:
-    key = _asset_key(prompt.native.get(_PIN_ASSET))
-    if key is not None:
-        assets[key] = prompt
+def _restore_content(content: PinContent, prompt: TextPrompt) -> None:
+    snapshot = prompt.native.get(_PIN_CONTENT)
+    if isinstance(snapshot, dict):
+        content.skill_content.update(deepcopy(snapshot["skill_content"]))
+        content.tool_schema.update(deepcopy(snapshot["tool_schema"]))
+        content.object_tool_schema.update(deepcopy(snapshot["object_tool_schema"]))
+        return
+
+    # 旧窗口的 PIN 只记录了正文区间。
+    key = prompt.native.get(_PIN_ASSET)
+    if isinstance(key, list):
+        _restore_entry(content, key, prompt.text)
 
     for asset, start, end in prompt.native.get(_PIN_ASSET_SPANS, ()):
-        key = _asset_key(asset)
-        if key is not None:
-            _add_asset(assets, key, prompt.text[start:end])
+        if isinstance(asset, list):
+            _restore_entry(content, asset, prompt.text[start:end])
 
 
-def _asset_key(value: object) -> _AssetKey | None:
-    if isinstance(value, list):
-        match value:
-            case [("skill" | "tool") as kind, str(source), str(item)]:
-                return kind, source, item
-            case ["method", str(source), str(class_key), str(method)]:
-                return "method", source, class_key, method
+def _restore_entry(content: PinContent, key: list, text: str) -> None:
+    if len(key) > 2 and text.startswith("# PIN · "):
+        # 旧存档把标题也保存在区间里。现在由分组统一生成标题。
+        text = text.partition("\n")[2]
 
-    return None
+    match key:
+        case [str(name)] if name in _PIN_SECTIONS:
+            section = _parse_schema(text)
+            if section is not None:
+                getattr(content, name).update(section)
+        case ["skill", str(skill_name), *selection]:
+            _add_skill(content, skill_name, text, whole=selection == ["{}"])
+        case ["tool", str(skill_name), str(tool_name)]:
+            _add_tool(content, skill_name, tool_name, _parse_schema(text))
+        case ["method", str(skill_name), str(class_key), str(method_name)]:
+            schema = _parse_schema(text)
+            if schema is not None:
+                _save_method_schema(content, _ObjectMethod(skill_name, class_key, method_name), schema)
+
+
+def _parse_schema(text: str) -> dict | None:
+    try:
+        schema = json.loads(text.removeprefix("```json\n").removesuffix("\n```"))
+
+    except json.JSONDecodeError:
+        return None
+
+    return schema if isinstance(schema, dict) else None
 
 
 def _collect_skill_load(
-        assets: dict[_AssetKey, TextPrompt],
+        content: PinContent,
         operation: str,
         args: object,
         result: object,
@@ -245,15 +284,14 @@ def _collect_skill_load(
     if operation == "get_skill_content":
         titles = args.get("title_tree")
         if isinstance(titles, dict):
-            selection = json.dumps(titles, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            _add_skill(assets, skill, selection, result)
+            _add_skill(content, skill, result, whole=not titles)
 
     elif operation == "load_tools_from_python_file" and isinstance(result, dict):
         groups = result.get("new tools from file")
         tools = groups.get(skill) if isinstance(groups, dict) else None
         for schema in tools if isinstance(tools, list) else ():
             if isinstance(schema, dict) and (key := _tool_key(schema)) and key[0] == skill:
-                _add_tool(assets, *key, schema)
+                _add_tool(content, *key, schema)
 
 
 def _tool_key(data: dict) -> ToolKey | None:
@@ -265,64 +303,84 @@ def _tool_key(data: dict) -> ToolKey | None:
     return None
 
 
-def _method_key(data: dict, method: object) -> _MethodKey | None:
+def _object_method(data: dict, method: object) -> _ObjectMethod | None:
     source = data.get("source_skill_name")
     class_key = data.get("object_class_key")
     if (
             isinstance(source, str) and source and isinstance(class_key, str) and class_key
             and isinstance(method, str) and method
     ):
-        return source, class_key, method
+        return _ObjectMethod(source, class_key, method)
 
     return None
 
 
-def _method_task_key(task: dict) -> _MethodKey | None:
+def _task_method(task: dict) -> _ObjectMethod | None:
     data = task.get("data")
     function = task.get("function")
     if isinstance(data, dict) and isinstance(function, str) and function.startswith("object:"):
-        return _method_key(data, data.get("method_name"))
+        return _object_method(data, data.get("method_name"))
 
     return None
 
 
-def _method_response_key(args: dict, result: object) -> _UsageKey | None:
+def _record_method_response(usage: _PinUsage, args: dict, result: object) -> bool:
     object_id = args.get("object_id")
     if not object_id or not isinstance(result, dict) or result.get("object_id") != object_id:
-        return None
+        return False
+
+    method = _object_method(result, args.get("method_name"))
+    if method:
+        usage.use_method(method)
+        return True
 
     # 旧响应缺少完整类标识，仍可统计来源 SKILL 的使用次数。
     source = result.get("source_skill_name")
     if "object_class_key" not in result and result.get("object_class_name") and isinstance(source, str) and source:
-        return source, None
+        usage.skills.add(source)
+        return True
 
-    return _method_key(result, args.get("method_name"))
+    return False
 
 
-def _add_skill(assets: dict[_AssetKey, TextPrompt], skill: str, selection: str, content: object) -> None:
-    if not isinstance(content, str) or not content.strip() or content.startswith("标题树有误:"):
+def _add_skill(content: PinContent, skill_name: str, markdown: object, *, whole: bool) -> None:
+    if not isinstance(markdown, str) or not markdown.strip() or markdown.startswith("标题树有误:"):
         return
 
-    whole = ("skill", skill, "{}")
-    if selection == "{}":
-        for key in list(assets):
-            if key[:2] == whole[:2]:
-                del assets[key]
+    tree = parse_markdown_to_nested_dict(markdown)
+    if tree.keys() == {"_preamble"}:
+        tree["_preamble"] = markdown
 
-    elif whole in assets:
-        return
+    elif tree.keys() <= {skill_name, "_preamble"} and not tree.get("_preamble"):
+        # SkillManager 用技能名包一层，PinContent 已经用技能名索引。
+        root = tree.get(skill_name)
+        if isinstance(root, dict):
+            tree = root
+            if tree.get("_content") == "":
+                tree.pop("_content")
 
-    key = ("skill", skill, selection)
-    _add_asset(assets, key, f"# PIN · SKILL {skill}\n{content}")
+    if whole or skill_name not in content.skill_content:
+        content.skill_content[skill_name] = tree
+
+    else:
+        _merge_skill_sections(content.skill_content[skill_name], tree)
 
 
-def _add_tool(assets: dict[_AssetKey, TextPrompt], source: str, tool: str, schema: object) -> None:
+def _merge_skill_sections(current: dict, incoming: dict) -> None:
+    for title, section in incoming.items():
+        if isinstance(section, dict) and isinstance(current.get(title), dict):
+            _merge_skill_sections(current[title], section)
+
+        elif section or title not in current:
+            current[title] = section
+
+
+def _add_tool(content: PinContent, source: str, tool: str, schema: object) -> None:
     if isinstance(schema, dict) and _tool_key(schema) == (source, tool) and isinstance(schema.get("parameters"), dict):
-        text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
-        _add_asset(assets, ("tool", source, tool), f"# PIN · 工具格式 {source}/{tool}\n{text}")
+        content.tool_schema.setdefault(source, {})[tool] = deepcopy(schema)
 
 
-def _add_method(assets: dict[_AssetKey, TextPrompt], args: object, result: object) -> None:
+def _add_method(content: PinContent, args: object, result: object) -> None:
     if not isinstance(args, dict) or not isinstance(result, dict):
         return
 
@@ -330,22 +388,15 @@ def _add_method(assets: dict[_AssetKey, TextPrompt], args: object, result: objec
     if not object_id or result.get("object_id") != object_id:
         return
 
-    key = _method_key(result, args.get("method_name"))
+    method = _object_method(result, args.get("method_name"))
     schema = result.get("schema")
-    if key is None or not isinstance(schema, dict) or not isinstance(schema.get("parameters"), dict):
+    if method is not None and isinstance(schema, dict):
+        _save_method_schema(content, method, schema)
+
+
+def _save_method_schema(content: PinContent, method: _ObjectMethod, schema: dict) -> None:
+    if schema.get("name") != method.name or not isinstance(schema.get("parameters"), dict):
         return
 
-    source, class_key, method = key
-    if schema.get("name") != method:
-        return
-
-    text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
-    title = f"# PIN · 对象方法格式 {source}/{class_key}.{method}"
-    _add_asset(assets, ("method", source, class_key, method), f"{title}\n{text}")
-
-
-def _add_asset(assets: dict[_AssetKey, TextPrompt], key: _AssetKey, text: str) -> None:
-    prompt = TextPrompt("user", text)
-    # 只存来源和加载范围，正文仍由 Context 自身序列化。
-    prompt.native[_PIN_ASSET] = list(key)
-    assets[key] = prompt
+    classes = content.object_tool_schema.setdefault(method.skill_name, {})
+    classes.setdefault(method.class_key, {})[method.name] = deepcopy(schema)

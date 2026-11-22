@@ -42,12 +42,12 @@ class GoalStep:
         return cls(id=uuid4().hex, working_on=text)
 
     def finish(self, result: str | None) -> None:
-        if self.result is None:
-            # 空字符串表示该步骤已经收尾，但没有记录结果摘要。
-            self.result = "" if result is None else result
+        if result is not None:
+            self.result = result
 
-        elif result is not None and result != self.result:
-            raise ValueError("步骤已收尾，请用新步骤记录纠正")
+        elif self.result is None:
+            # 空字符串表示该步骤已经收尾，但没有记录结果摘要。
+            self.result = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +58,7 @@ class GoalTaskLink:
 
 @dataclass(frozen=True, slots=True)
 class GoalSummary:
-    id: str
+    goal_id: str
     target: str
     status: GoalStatus
     working_on: str | None
@@ -67,7 +67,7 @@ class GoalSummary:
 
 @dataclass(slots=True)
 class Goal:
-    id: str
+    goal_id: str
     target: str
     status: GoalStatus = GoalStatus.ACTIVE
     steps: list[GoalStep] = field(default_factory=list)
@@ -81,7 +81,7 @@ class Goal:
             raise ValueError("target 不能为空")
 
         steps = [GoalStep.create(working_on)] if working_on is not None else []
-        return cls(id=uuid4().hex, target=target, steps=steps)
+        return cls(goal_id=uuid4().hex, target=target, steps=steps)
 
     @property
     def working_on(self) -> str | None:
@@ -123,7 +123,7 @@ class _GoalStepResult(TypedDict):
 
 
 class GoalSummaryResult(TypedDict):
-    id: str
+    goal_id: str
     target: str
     status: GoalStatus
     working_on: str | None
@@ -169,7 +169,7 @@ def _to_step_result(step: GoalStep, task_ids: dict[str, list[str]]) -> _GoalStep
 
 def _to_goal_summary(goal: GoalSummary) -> GoalSummaryResult:
     return {
-        "id": goal.id,
+        "goal_id": goal.goal_id,
         "target": goal.target,
         "status": goal.status,
         "working_on": goal.working_on,
@@ -180,7 +180,7 @@ def _to_goal_summary(goal: GoalSummary) -> GoalSummaryResult:
 def _to_goal_info(goal: Goal) -> _GoalInfoResult:
     task_ids = _task_ids_by_step(goal)
     return {
-        "goal_id": goal.id,
+        "goal_id": goal.goal_id,
         "target": goal.target,
         "status": goal.status,
         "working_on": goal.working_on,
@@ -210,9 +210,9 @@ class AgentGoalManager:
             await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, self._store.insert_goal, goal)
             if self._history is not None:
                 step_id = goal.steps[0].id if goal.steps else None
-                self._history.goal_event("CREATE", goal.id, step_id)
+                self._history.goal_event("CREATE", goal.goal_id, step_id)
 
-        return goal.id
+        return goal.goal_id
 
     async def list_goals(
             self,
@@ -221,7 +221,7 @@ class AgentGoalManager:
         """
         列出当前所有目标。
         :param tail: 列出最新的多少个目标，默认10个。
-        :return: 操作结果字典。
+        :return: 返回 goals 和 message。每条目标摘要含 goal_id、target、status、working_on 和 result。
         """
         # tail=0 时读一条以区分空库和主动请求空列表。
         stored_tail = 1 if tail == 0 else tail
@@ -261,7 +261,7 @@ class AgentGoalManager:
         推进指定目标进下一个步骤。
         :param goal_id: 目标id。
         :param working_on: 一句话描述下一个步骤要做的事情。
-        :param result: 可选，一句描述当前步骤的结果，尽量填。
+        :param result: 可选。传入时写入或更新上一步的结果，包括已收尾的步骤。省略时保留已有结果，首次开启步骤时省略。
         :return: 操作结果字典
         """
         step = GoalStep.create(working_on)

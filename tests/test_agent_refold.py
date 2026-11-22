@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 
@@ -101,6 +102,11 @@ def test_refold_reads_exact_prompt_and_task_snapshots_through_goal_or_step(tmp_p
         for selector in ({"task_id": "task-1"}, {"goal_id": goal_id}, {"step_id": step_id}):
             result = await refold.refold(**selector)
             assert "upload.log" in result["text"] and "写权限不足" in result["text"]
+
+        goal_result = await refold.refold(goal_id=goal_id)
+        goal_data, _ = json.JSONDecoder().raw_decode(goal_result["text"])
+        assert goal_data["goal_id"] == goal_id
+        assert "id" not in goal_data
 
         history.history.clear()
         result = await refold.refold(step_id=step_id)

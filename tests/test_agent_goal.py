@@ -75,6 +75,36 @@ def test_completed_goal_may_be_marked_active(tmp_path) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("previous_result", "updated_result"), [
+    (None, "补写步骤结果"),
+    ("旧步骤结果", "修订步骤结果"),
+    ("旧步骤结果", None),
+])
+def test_move_on_can_update_the_previous_step_when_reopening(tmp_path, previous_result, updated_result) -> None:
+    async def run() -> None:
+        store = AgentStore(tmp_path)
+        manager = AgentGoalManager(store)
+        goal_id = await manager.create_goal("排查上传失败", "第一次验证")
+        if previous_result is not None:
+            store.update_goal(goal_id, lambda goal: goal.steps[-1].finish(previous_result))
+
+        closed = await manager.set_goal_status(goal_id, "FAIL", "上次复测失败")
+        assert closed["steps"][-1]["result"] == (previous_result or "")
+
+        moved = await manager.move_on(goal_id, "再次验证", updated_result)
+        expected = previous_result if updated_result is None else updated_result
+        assert moved["prev_step"] == {**closed["steps"][-1], "result": expected}
+        assert moved["new_step"]["working_on"] == "再次验证"
+        assert moved["new_step"]["result"] is None
+
+        restored = await AgentGoalManager(AgentStore(tmp_path)).get_goal(goal_id)
+        assert restored["status"] is GoalStatus.ACTIVE
+        assert restored["result"] == closed["result"]
+        assert restored["steps"] == [moved["prev_step"], moved["new_step"]]
+
+    asyncio.run(run())
+
+
 def test_goal_can_record_an_overall_result_without_any_steps(tmp_path) -> None:
     async def run() -> None:
         manager = AgentGoalManager(AgentStore(tmp_path))
@@ -91,8 +121,6 @@ def test_goal_operations_mark_the_agent_timeline(tmp_path, monkeypatch) -> None:
     settings = SimpleNamespace(Agent=SimpleNamespace(**DEFAULT_SETTING["Agent"]))
     for module in (agent_module, agent_runtime, agent_structure):
         monkeypatch.setattr(module, "SETTING_CFG", settings)
-
-    monkeypatch.setattr(agent_module, "WebSearch", SimpleNamespace)
 
     async def run() -> None:
         agent = BaseAgent("test", tmp_path)
@@ -192,10 +220,12 @@ def test_external_tool_task_links_to_dispatch_step(tmp_path, monkeypatch) -> Non
         assert set(agent._store.load_state().tasks["pending"]) == {upload_task.id, schedule_task.id}
 
         stored_goal = agent._store.get_goal(first)
+        assert stored_goal.goal_id == first
         assert stored_goal.working_on == "验证结果"
         assert stored_goal.steps[0].working_on == "查日志"
         assert stored_goal.tasks[0].task_id == upload_task.id
-        assert agent._store.list_goals()[0].target == initial["target"]
+        summary = agent._store.list_goals()[0]
+        assert summary.goal_id == first and summary.target == initial["target"]
 
         with pytest.raises(ValueError, match="不存在"):
             await dispatch("missing.log", "unknown")
@@ -287,10 +317,10 @@ def test_list_goals_returns_the_last_requested_goals_in_creation_order(tmp_path)
         goal_ids = [await manager.create_goal(f"Goal {index}") for index in range(12)]
 
         overview = await manager.list_goals()
-        assert [goal["id"] for goal in overview["goals"]] == goal_ids[-10:]
+        assert [goal["goal_id"] for goal in overview["goals"]] == goal_ids[-10:]
         assert overview["message"]
         limited = await manager.list_goals(tail=2)
-        assert [goal["id"] for goal in limited["goals"]] == goal_ids[-2:]
+        assert [goal["goal_id"] for goal in limited["goals"]] == goal_ids[-2:]
         empty = await manager.list_goals(tail=0)
         assert empty["goals"] == []
         assert empty["message"]
@@ -323,9 +353,9 @@ def test_list_active_goals_returns_all_active_and_waiting_goals(tmp_path) -> Non
             await manager.set_goal_status(closed_id, status)
 
         active = await manager.list_active_goals()
-        assert [goal["id"] for goal in active] == [*active_ids, waiting_id]
+        assert [goal["goal_id"] for goal in active] == [*active_ids, waiting_id]
         assert active[-1] == {
-            "id": waiting_id,
+            "goal_id": waiting_id,
             "target": "等待确认",
             "status": GoalStatus.WAITING,
             "working_on": "等待对方回复",

@@ -668,7 +668,11 @@ class AgentObjectToolManager:
             return {}
 
         result = {}
+        now = time.time()
         for object_id, proxy in self._hook_objects.items():
+            if proxy.expired(now):
+                continue
+
             result.setdefault(proxy.source_skill_name, {}).setdefault(proxy.source_method_name, []).append(object_id)
 
         return result

@@ -231,6 +231,19 @@ def test_edit_file_applies_multiple_hunks_to_the_numbered_lines(tmp_path):
     assert target.read_bytes() == b"title\r\nnew\r\nmiddle\r\nlast\r\nadded\r\n"
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_edit_file_matches_read_file_first_line_and_preserves_the_bom(tmp_path, encoding):
+    target = tmp_path / "draft.txt"
+    target.write_bytes("旧内容\r\n".encode(encoding))
+    tools = BasicOps(tmp_path, "disable", None)
+    first_line, = tools.read_file(target.name)["lines"]
+    patch = f"@@ -1 +1 @@\n-{first_line['text']}\n+新内容\n"
+
+    assert tools.edit_file(target.name, patch) == target.name
+    assert target.read_bytes() == "新内容\r\n".encode(encoding)
+    assert tools.read_file(target.name)["lines"] == [{"line": 1, "text": "新内容"}]
+
+
 def test_edit_file_leaves_the_file_unchanged_if_a_later_hunk_mismatches(tmp_path):
     target = tmp_path / "draft.txt"
     original = b"old\nother\nold\n"
@@ -580,8 +593,8 @@ def test_download_can_store_directly_in_the_shared_cache(tmp_path, monkeypatch):
     store.assert_called_once_with(b"asset")
 
 
-@pytest.mark.parametrize("status", [404, None])
-def test_download_failures_return_status_without_overwriting_the_file(tmp_path, monkeypatch, status):
+@pytest.mark.parametrize(("status", "error_type"), [(404, ValueError), (None, RuntimeError)])
+def test_download_failures_raise_with_status_without_overwriting_the_file(tmp_path, monkeypatch, status, error_type):
     from TIYA.agent_tools.basic_ops.tools import runtime
 
     def respond(request):
@@ -595,10 +608,12 @@ def test_download_failures_return_status_without_overwriting_the_file(tmp_path, 
     existing = tmp_path / "keep.txt"
     existing.write_bytes(b"keep me")
 
-    result = BasicOps(tmp_path, "disable", None).download_file(
-        "https://example.test/asset", "keep.txt", overwrite=True,
-    )
+    with pytest.raises(error_type) as raised:
+        BasicOps(tmp_path, "disable", None).download_file(
+            "https://example.test/asset", "keep.txt", overwrite=True,
+        )
 
+    result, = raised.value.args
     assert result["success"] is False
     assert result["message"]
     assert result["status_code"] == ("" if status is None else status)
@@ -607,6 +622,61 @@ def test_download_failures_return_status_without_overwriting_the_file(tmp_path, 
     assert result["size"] == ""
     assert existing.read_bytes() == b"keep me"
     assert list(tmp_path.iterdir()) == [existing]
+
+
+@pytest.mark.parametrize("headers", [{"Content-Length": "5"}, {}])
+def test_download_checks_declared_size_before_reading_and_actual_size_while_streaming(tmp_path, monkeypatch, headers):
+    from TIYA.agent_tools.basic_ops.tools import runtime
+
+    reads = []
+
+    class Body(httpx.SyncByteStream):
+        def __iter__(self):
+            reads.append(True)
+            yield b"demo"
+            yield b"x"
+
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, headers=headers, stream=Body()),
+    ))
+    monkeypatch.setattr(runtime.httpx, "Client", lambda **_: client)
+    monkeypatch.setattr(BasicOps, "_DOWNLOAD_LIMIT", 4)
+
+    with pytest.raises(ValueError) as raised:
+        BasicOps(tmp_path, "disable", None).download_file("https://example.test/asset", "asset")
+
+    result, = raised.value.args
+    assert result["status_code"] == 200
+    assert "超过" in result["message"]
+    assert reads == ([] if headers else [True])
+    assert not list(tmp_path.iterdir())
+
+
+def test_read_file_strips_only_the_initial_bom_and_preserves_utf8_at_the_byte_limit(tmp_path, monkeypatch):
+    tools = BasicOps(tmp_path, "disable", None)
+    (tmp_path / "encoded.txt").write_bytes("\ufeff中文\n\ufeff正文\n".encode("utf-8"))
+
+    assert tools.read_file("encoded.txt")["lines"] == [
+        {"line": 1, "text": "中文"},
+        {"line": 2, "text": "\ufeff正文"},
+    ]
+    assert tools.read_file("encoded.txt", start_line=2)["lines"] == [{"line": 2, "text": "\ufeff正文"}]
+
+    monkeypatch.setattr(BasicOps, "_READ_LIMIT", 4)
+    result = tools.read_file("encoded.txt")
+    assert result["lines"] == [{"line": 1, "text": "中"}]
+    assert result["truncated"] is True
+
+
+def test_read_file_reports_the_relative_path_and_line_of_invalid_utf8(tmp_path, monkeypatch):
+    tools = BasicOps(tmp_path, "disable", None)
+    (tmp_path / "encoded.txt").write_bytes(b"ok\n\xffabc\n")
+    monkeypatch.setattr(BasicOps, "_READ_LIMIT", 2)
+
+    with pytest.raises(ValueError, match=r"UTF-8.*encoded\.txt.*第 2 行") as raised:
+        tools.read_file(str(tmp_path / "encoded.txt"), start_line=2)
+
+    assert str(tmp_path) not in str(raised.value)
 
 
 def test_docker_launch_mounts_only_current_temp(tmp_path):
@@ -721,6 +791,9 @@ def test_shell_keeps_state_and_emits_numbered_output(tmp_path, mode):
             enqueue, AsyncMock(), ttl_seconds=10,
         )
         try:
+            with pytest.raises(ValueError, match=r"Ctrl\+C"):
+                await session.write_stdin("\x03")
+
             first, second = ("$testValue = 'persistent'", "Write-Output $testValue") if os.name == "nt" else (
                 "testValue=persistent", "printf '%s\\n' \"$testValue\"",
             )

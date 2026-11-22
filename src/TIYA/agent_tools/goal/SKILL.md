@@ -23,9 +23,9 @@ metadata:
 | 目的 | 工具与用法 |
 | --- | --- |
 | 创建目标 | `create_goal`。用 `target` 一句话写清要达成什么。可用 `working_on` 同时开启第一步。返回的字符串就是 `goal_id`。 |
-| 查找目标 | `list_goals`。默认取最近创建的 10 个目标，用 `tail` 调整数量。返回 `goals` 和 `message`。目标摘要含 `id`、`target`、`status`、`working_on` 和整体 `result`，未记录结果时为 `null`。需要调用其他 Goal 工具时，将摘要的 `id` 填入 `goal_id`。 |
+| 查找目标 | `list_goals`。默认取最近创建的 10 个目标，用 `tail` 调整数量。返回 `goals` 和 `message`。目标摘要含 `goal_id`、`target`、`status`、`working_on` 和整体 `result`，未记录结果时为 `null`。调用其他 Goal 工具时可直接使用该 `goal_id`。 |
 | 查看详情 | `get_goal`，传入 `goal_id`。返回目标描述、状态、当前步骤、整体结果，以及按顺序排列的步骤。 |
-| 推进步骤 | `move_on`。传 `goal_id` 和下一步的 `working_on`，可用 `result` 记录上一步的结果。返回 `prev_step` 和 `new_step`。首次开启步骤时 `prev_step` 为 `null`。 |
+| 推进步骤 | `move_on`。传 `goal_id` 和下一步的 `working_on`。可用 `result` 写入或修订上一步的结果，省略则保留已有结果。返回 `prev_step` 和 `new_step`。首次开启步骤时省略 `result`，返回的 `prev_step` 为 `null`。 |
 | 更新状态 | `set_goal_status`。传 `goal_id` 和新 `status`，结束目标时可用 `result` 填写整体结果。返回更新后的目标详情。 |
 
 `list_goals` 的列表包含已结束的目标。传 `tail=0` 时返回空列表。当前 Agent 还没有目标时，`message` 会给出提示。
@@ -55,12 +55,12 @@ metadata:
 
 ### 换窗后如何续接
 
-用活跃 Goal 摘要中的 `id` 沿用原目标。结合 `working_on`、对话摘要和本轮输入判断下一步。需要核对已有步骤或整体结果时，用 `get_goal` 查看详情。需要核对工具执行时，通过关联的 `task_id` 使用 `get_task_info`。
+用活跃 Goal 摘要中的 `goal_id` 沿用原目标。结合 `working_on`、对话摘要和本轮输入判断下一步。需要核对已有步骤或整体结果时，用 `get_goal` 查看详情。需要核对工具执行时，通过关联的 `task_id` 使用 `get_task_info`。
 
 
 ## 推进步骤
 
-可以先完成当前步骤下的工具调用，确认关键结果后再调用 `move_on`。如果已有工具仍在后台运行，它的任务 ID 会留在派发时所属的步骤。已收尾的步骤保留原记录，需要纠正结论时，在新步骤记录后续发现。
+可以先完成当前步骤下的工具调用，确认关键结果后再调用 `move_on`。如果已有工具仍在后台运行，它的任务 ID 会留在派发时所属的步骤。即使上一步已收尾，也可以在推进时通过 `result` 补写或修订它的结论。
 
 下面的调用记下「核对上传日志」的结果，并开启复测。
 

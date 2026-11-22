@@ -50,7 +50,7 @@ metadata:
 ## 下载文件
 
 - 用 `download_file` 下载已知的 HTTP(S) 文件直链，单个文件最多 64 MiB。保存到工作区时传 `path`，直接存入共享缓存时传 `to_cache=true`。
-- 先检查 `success`。失败时看 `message` 和 `status_code`。成功时取工作区相对 `path` 或缓存 `hash_name`，`size` 是字节数。缺值字段用空字符串表示。
+- 成功时取工作区相对 `path` 或缓存 `hash_name`，`size` 是字节数。失败时查看异常中的 `message` 和 `status_code`。
 
 ---
 
@@ -84,11 +84,12 @@ metadata:
 
 1. 用 `open_shell` 创建终端并取得 `object_id`。
 2. 首次向这个终端发送命令前，必须用 `object_method_executor` 调用 `get_shell_type`，传 `arguments={}`。拿到 `powershell` 或 `bash` 后，使用对应的命令和路径语法。
-3. 用 `object_method_executor` 调用该对象的 `write_stdin`。传 `arguments={"text": "echo ready"}` 时，工具会默认追加换行。  
+3. 如果终端类型是 `powershell`，需要注意编码问题。即使输入编码已经默认设置为 `utf-8`，但 `powershell 5.x.x` 默认写入文件编码依旧是 `GBK` 并且带 BOM，需要做对应的处理。
+4. 用 `object_method_executor` 调用该对象的 `write_stdin`。传 `arguments={"text": "echo ready"}` 时，工具会默认追加换行。  
    返回的 `bytes_written` 是写入字节数，命令输出另行读取。
-4. 用 `read_output` 读取输出。`tail_lines=20` 取最近 20 行，`lines` 每项含行号 `line`、来源 `stream`（`stdout` 或 `stderr`）、正文 `text`。`partial=true` 表示该条是行片段。
+5. 用 `read_output` 读取输出。`tail_lines=20` 取最近 20 行，`lines` 每项含行号 `line`、来源 `stream`（`stdout` 或 `stderr`）、正文 `text`。`partial=true` 表示该条是行片段。
    用 `next_cursor` 作为下次的 `from_line`。`gap=true` 表示旧输出已淘汰，可从 `first_available_line` 继续。`last_available_line` 是缓冲区末行，`truncated=true` 表示单次返回受限。`timeout_seconds` 最长可等 30 秒。
-5. 用完后对同一个 `object_id` 调用 `close`，从 `returncode` 取得 Shell 退出码。
+6. 用完后对同一个 `object_id` 调用 `close`，从 `returncode` 取得 Shell 退出码。
 
 短命令可以用默认的 `manual` 模式主动读取。需要自动获取输出时，在创建终端时选 `on_output`，或用 `interval` 配合 `interval_seconds` 定期检查。  
 自动事件的 `content` 中，`type="shell_output"` 的项包含与 `read_output` 相同的输出字段。用 `reference_id` 关联会话，用 `object_id` 执行对象方法。

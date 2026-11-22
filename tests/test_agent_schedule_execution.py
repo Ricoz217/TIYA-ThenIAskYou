@@ -123,6 +123,24 @@ class TestAgentScheduleExecution(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("已达到重试上限" in message for message in logger.error_messages))
         self.assertEqual(callbacks, [task])
 
+    async def test_scheduled_task_honors_error_type_and_current_retry_limit(self):
+        for error_type, updated_limit in ((ValueError, 3), (RuntimeError, 1), (TimeoutError, 1)):
+            with self.subTest(error_type=error_type, updated_limit=updated_limit):
+                async def fail():
+                    task.retry_limit = updated_limit
+                    raise error_type("scheduled failure")
+
+                task = AgentScheTask(function={"fail": fail}, retry_limit=3)
+                agent, logger, callbacks = self._new_agent(task)
+                with patch("TIYA.agent.agent._log", logger):
+                    await BaseAgent.run_schedule_task(agent, task.id)
+
+                self.assertEqual(task.attempt, 1)
+                expected_status = TaskStatus.TIMEOUT if error_type is TimeoutError else TaskStatus.EXCEPTION
+                self.assertIs(task.status, expected_status)
+                self.assertTrue(task.event.is_set())
+                self.assertEqual(callbacks, [task])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

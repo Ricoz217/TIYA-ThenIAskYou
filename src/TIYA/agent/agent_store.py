@@ -329,7 +329,7 @@ class AgentStore:
         with self._connection() as connection, connection:
             connection.execute(
                 "INSERT INTO goals(id, target, status, steps, result) VALUES (?, ?, ?, ?, ?)",
-                (goal.id, goal.target, goal.status, _encode([asdict(step) for step in goal.steps]), goal.result),
+                (goal.goal_id, goal.target, goal.status, _encode([asdict(step) for step in goal.steps]), goal.result),
             )
 
     def list_goals(
@@ -386,7 +386,7 @@ class AgentStore:
 
         target, status, encoded_steps, result = row
         return Goal(
-            id=goal_id,
+            goal_id=goal_id,
             target=target,
             status=GoalStatus(status),
             steps=[GoalStep(**step) for step in json.loads(encoded_steps)],
@@ -408,7 +408,7 @@ class AgentStore:
             update(goal)
             connection.execute(
                 "UPDATE goals SET status=?, steps=?, result=? WHERE id=?",
-                (goal.status, _encode([asdict(step) for step in goal.steps]), goal.result, goal.id),
+                (goal.status, _encode([asdict(step) for step in goal.steps]), goal.result, goal.goal_id),
             )
             return goal
 

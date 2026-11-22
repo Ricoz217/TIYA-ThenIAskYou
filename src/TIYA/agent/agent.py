@@ -30,10 +30,10 @@ from TIYA.utils import debug, timestamp2text
 from TIYA.agent.agent_prompt import AgentPrompt
 from TIYA.agent.agent_structure import (AgentTask, AgentScheTask, AgentTaskQueue, AgentHistoryManager, AgentContext,
                                         AgentHistory, Trigger, AgentScheTaskManage, _ts_done, SubTaskError,
-                                        translate_task_status, CallbackMode)
-from TIYA.agent.agent_runtime import AgentWorkerManager, task_goal_id
-from TIYA.agent.agent_context_compression import compress as compress_agent_context
-from TIYA.agent.agent_context_pin import PinPolicy, compose_pin
+                                        translate_task_status, CallbackMode, TaskStatus)
+from TIYA.agent.agent_runtime import AgentWorkerManager, should_retry_task, task_goal_id
+from TIYA.agent.agent_context_compression import CompressContextData, compress as compress_agent_context
+from TIYA.agent.agent_context_pin import PinContent, PinPolicy, collect_pin_content
 from TIYA.agent.agent_store import AgentSnapshot, AgentStore
 from TIYA.agent.agent_skill import ObjectToolsMethods, SkillManager
 from TIYA.agent.agent_object_tool import (
@@ -162,10 +162,10 @@ class BaseAgent:
             "create_task": {"wait": True, "callback": "EXCEPTION"},
             "create_schedule_task": {"wait": True, "callback": "EXCEPTION"},
             "cancel_schedule_task": {"wait": True, "callback": "NEVER"},
-            "list_tasks_status": {"wait": True, "callback": "CALL"},
-            "get_task_data": {"wait": True, "callback": "CALL"},
+            "list_tasks": {"wait": True, "callback": "CALL"},
+            "get_task_info": {"wait": True, "callback": "CALL"},
             "list_external_tools": {"wait": True, "callback": "CALL"},
-            "notepad": {"wait": False, "callback": "ALWAYS"},
+            "memorandum": {"wait": False, "callback": "ALWAYS"},
             "run_external_tool": {"wait": True, "callback": "EXCEPTION"},
             "object_method_executor": {"wait": True, "callback": "EXCEPTION"},
             "load_external_tool": {"wait": True, "callback": "CALL"},
@@ -1091,6 +1091,7 @@ class BaseAgent:
         if active_object:
             prefix_text += f"\n\n## 当前活跃托管对象\n\n{json.dumps(active_object, ensure_ascii=False, indent=2)}\n"
 
+        return Prompts(TextPrompt(role="user", text=prefix_text))
 
     # =========================================================
     # 主入口
@@ -1668,9 +1669,8 @@ class BaseAgent:
         task.attempt = 0
         task.exceptions.clear()
         task.results.clear()
-        max_attempts = task.retry_limit if task.retry_limit > 0 else 1
         try:
-            while task.attempt < max_attempts:
+            while True:
                 token = self._task_queue.task_context.set(task.id)
                 goal_token = task_goal_id.set(task.goal_id)
                 try:
@@ -1687,8 +1687,10 @@ class BaseAgent:
                         result = await asyncio.wait_for(loop.run_in_executor(AGENT_EXECUTOR, ctx.run, warp_function),
                                                         timeout=timeout)
 
-                except asyncio.TimeoutError:
+                except asyncio.TimeoutError as E:
                     task.set_timeout()
+                    if not should_retry_task(task, E):
+                        break
 
                 except asyncio.CancelledError:
                     task.set_cancel()
@@ -1698,6 +1700,8 @@ class BaseAgent:
                 except Exception as E:
                     _log.error(E)
                     task.set_exception(E)
+                    if not should_retry_task(task, E):
+                        break
 
                 else:
                     task.results["result"] = result
@@ -1714,10 +1718,13 @@ class BaseAgent:
                     task_goal_id.reset(goal_token)
                     self._task_queue.task_context.reset(token)
 
-            task_name = task.name if task.name else task.id
-            self._logger.error(
-                f"定时任务[{task_name}]执行失败，已达到重试上限[{max_attempts}]"
-            )
+            max_attempts = max(1, task.retry_limit)
+            if task.attempt >= max_attempts:
+                task_name = task.name if task.name else task.id
+                self._logger.error(
+                    f"定时任务[{task_name}]执行失败，已达到重试上限[{max_attempts}]"
+                )
+
             self._callback(task)
 
         finally:
@@ -1845,15 +1852,16 @@ class BaseAgent:
             self,
             source: Context,
             history: Sequence[AgentHistory],
-            limit: int,
+            previous: PinContent | None,
             *,
             tool_names: Mapping[str, str],
-    ) -> tuple[Context, Prompts]:
-        policy = self.pin_policy or PinPolicy(optional_token_budget=min(20480, limit // 4))
+    ) -> PinContent:
+        policy = self.pin_policy or PinPolicy()
         policy = replace(policy, keep_skills=policy.keep_skills | {"goal", "acm", "basic_ops"})
-        return compose_pin(
+        return collect_pin_content(
             source,
             history=history,
+            previous=previous,
             policy=policy,
             read_skill=self._skills.get_skill_content,
             read_tool_schema=self.load_external_tool,
@@ -1866,6 +1874,8 @@ class BaseAgent:
             new_prompt: Prompts | None = None,
             detach_notice: str = "",
             call_ids: Mapping[str, str] | None = None,
+            *,
+            event_data: CompressContextData,
     ) -> tuple[Context, Prompts]:
         tool_names = {
             call_name: f"{source_name}/{tool_name}"
@@ -1878,6 +1888,7 @@ class BaseAgent:
             history,
             self._goals,
             self.control.config,
+            event_data=event_data,
             new_prompt=new_prompt,
             detach_notice=detach_notice,
             call_ids=call_ids,
@@ -1894,24 +1905,25 @@ class BaseAgent:
         reason = "BaseAgent 自动压缩 Context"
         call_ids = self._last_call_ids.copy()
         notice = self._detach_tool_calls_for_context_reset(reason, preview=True)
+        event_data: CompressContextData = {}
         new_context, first_prompt = await self._prepare_context_compression(
-            history, new_prompt, notice, call_ids,
+            history, new_prompt, notice, call_ids, event_data=event_data,
         )
 
         await self._save_checkpoint_async()
         self._detach_tool_calls_for_context_reset(reason)
         self.control.replace_context(self._context.new(new_context))
-        self._history.compress_context(data={
-            "session_id": new_context.session_id,
-            "through_event_id": history[-1].id if history else None,
-        })
+        self._history.compress_context(data=event_data)
         await self.save_agent_async(save_context_history=True)
         return first_prompt
 
     async def compress_test(self) -> tuple[Context, Prompts]:
         """查看压缩产物，不切换当前窗口。"""
-        context, first_prompt = await self._prepare_context_compression(tuple(self._history.history))
-        debug(context, first_prompt)
+        event_data: CompressContextData = {}
+        context, first_prompt = await self._prepare_context_compression(
+            tuple(self._history.history), event_data=event_data,
+        )
+        debug(context.to_dict(), first_prompt.to_dict(), event_data.get("summary"))
         return context, first_prompt
 
     @staticmethod
@@ -2509,6 +2521,10 @@ class BaseAgent:
         tool不存在: 抛出"工具 <tool_name> 不存在"异常;
         source不存在: 抛出"工具源 <source_name> 异常"
         """
+        parent_task = self._get_task_lookup(True).get(self.get_self_id())
+        if parent_task is not None:
+            parent_task.retry_limit = 1  # 实际工具由子任务负责重试，父任务只派发一次。
+
         if arguments is None:
             arguments = {}
 
@@ -2539,13 +2555,10 @@ class BaseAgent:
         callback = default_callback or callback
 
         # 创建子任务
-        lookup_tasks: dict[str, AgentTask] = self._get_task_lookup(True)
-        name = self._functions_name_mapping.get(call_name, "")
-        self_id = self.get_self_id()
-        if not self_id or self_id not in lookup_tasks:
+        if parent_task is None:
             raise ValueError("父任务id不存在")
 
-        parent_task = lookup_tasks[self_id]
+        name = self._functions_name_mapping.get(call_name, "")
         call_id = parent_task.call_id
         sub_task = await self.add_task(
             call_name,
@@ -2567,8 +2580,8 @@ class BaseAgent:
         if sub_task.is_wait:
             await sub_task.event.wait()
             parent_task.exceptions.extend(sub_task.exceptions)
-            if sub_task.status.value == "EXCEPTION":
-                raise SubTaskError(f"子任务[{sub_task.id}]异常")
+            if sub_task.status is not TaskStatus.DONE:
+                raise SubTaskError(f"子任务[{sub_task.id}]{translate_task_status(sub_task.status)}")
 
             return sub_task.results["result"]
 

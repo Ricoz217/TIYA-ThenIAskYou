@@ -109,19 +109,23 @@ def test_acm_is_included_in_the_first_message_of_each_new_window(tmp_path):
         context = Context.from_dict(context.to_dict(), {})
 
         await manager.set_note("工作约定", "新内容")
-        context, updated = await compress(context, (), goals, ChatConfig(), acm=manager.snapshot(), attempts=0)
+        event_data = {}
+        context, updated = await compress(
+            context, (), goals, ChatConfig(), acm=manager.snapshot(), event_data=event_data, attempts=0,
+        )
         assert len(updated.prompts) == 1
         assert "新内容" in str(updated) and "旧内容" not in str(updated)
         context.append(updated)
         history = AgentHistoryManager(10)
+        history.compress_context(event_data)
         history.user_ask(updated.to_dict())
-        assert _dialog_lines(context, (), tuple(history.history), {}) == []
+        assert _dialog_lines(context, tuple(history.history), [history.history[-1]], {}, previous=event_data) == []
 
         await manager.set_note("独立承诺", "收到日志后复测。")
         assert await manager.clear_note() == {"changed": True, "deleted": 2, "markdown": "# ACM\n"}
         assert await manager.read_note() == "# ACM\n"
         _, empty = await compress(context, (), goals, ChatConfig(), acm=manager.snapshot(), attempts=0)
-        assert len(empty.prompts) == 1 and "暂无笔记" in str(empty)
+        assert len(empty.prompts) == 1 and "# ACM\n\n(无)" in str(empty)
         assert await AgentACM(tmp_path).read_note() == "# ACM\n"
         assert await manager.clear_note() == {"changed": False, "deleted": 0, "markdown": "# ACM\n"}
 

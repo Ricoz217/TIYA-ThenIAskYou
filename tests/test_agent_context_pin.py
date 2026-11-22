@@ -1,12 +1,12 @@
 import asyncio
+import json
 
 from TIYA.LLM_connect import ChatConfig, Context, Prompts, SystemPrompt, TextPrompt, ToolCall, ToolInput, ToolResponse
 from TIYA.agent.agent_context_compression import compress
-from TIYA.agent.agent_context_pin import PinPolicy, compose_pin
+from TIYA.agent.agent_context_pin import _PIN_ASSET_SPANS, PinContent, PinPolicy, collect_pin_content
 from TIYA.agent_tools.goal.tools.agent_goal import AgentGoalManager
-from TIYA.agent.agent_store import AgentStore
+from TIYA.agent.agent_store import AgentSnapshot, AgentStore
 from TIYA.agent.agent_structure import AgentHistory, HistoryType
-from TIYA.llm.usage import estimate
 
 
 def _tool(source, name):
@@ -31,6 +31,14 @@ def _use(context, call_id, skill, tool):
 
 def _text(prompts):
     return "\n".join(prompt.text for prompt in prompts if isinstance(prompt, TextPrompt))
+
+
+def _pin_block(text, title):
+    section = text.split(f"## {title}\n", 1)[1].lstrip("\n")
+    if section.startswith("(无)"):
+        return None
+
+    return json.loads(section.removeprefix("```json\n").split("\n```", 1)[0])
 
 
 def _method_schema(object_id, class_key, description):
@@ -63,7 +71,41 @@ def _method_task(call_id, class_key):
     })
 
 
-def test_pin_keeps_required_docs_and_schemas_without_usage():
+def test_pin_collects_nested_dictionaries_and_merges_sections():
+    source = Context()
+    reader = "demo.primary.Reader"
+    object_id = "obj:demo:create:1"
+    sections = [
+        ({"demo": {"指南": {"读取": {}}}}, "# demo\n\n## 指南\n说明正文\n\n### 读取\n读取正文"),
+        ({"demo": {"指南": {"写入": {}}}}, "# demo\n\n## 指南\n说明正文\n\n### 写入\n写入正文"),
+    ]
+    for index, (selection, markdown) in enumerate(sections):
+        _record(source, f"skill-{index}", "run_external_tool", {
+            "source_name": "skill_installer",
+            "tool_name": "get_skill_content",
+            "arguments": {"skill_name": "demo", "title_tree": selection},
+        }, markdown)
+
+    schema = _tool("demo", "search")
+    _record(source, "load-search", "load_external_tool", schema, schema)
+    _use(source, "search", "demo", "search")
+    method = _method_schema(object_id, reader, "读取对象")
+    _load_method(source, "load-read", object_id, method)
+
+    content = collect_pin_content(source, history=[_method_task("read", reader)])
+
+    assert content.skill_content == {"demo": {"指南": {
+        "_content": "说明正文",
+        "读取": {"_content": "读取正文"},
+        "写入": {"_content": "写入正文"},
+    }}}
+    assert content.tool_schema == {"demo": {"search": schema}}
+    assert content.object_tool_schema == {"demo": {reader: {"read": method["schema"]}}}
+    content.tool_schema["demo"]["search"]["parameters"].clear()
+    assert schema["parameters"] == {"type": "object"}
+
+
+def test_pin_keeps_required_docs_and_schemas_without_usage(tmp_path):
     def native_tool():
         pass
 
@@ -74,14 +116,18 @@ def test_pin_keeps_required_docs_and_schemas_without_usage():
     policy = PinPolicy(
         keep_skills=frozenset({"rules_only"}),
         keep_tools=frozenset({("external", "always_tool")}),
-        optional_token_budget=0,
     )
-    new, first_prompt = compose_pin(
+    goals = AgentGoalManager(AgentStore(tmp_path))
+    new, first_prompt = asyncio.run(compress(
         original,
-        policy=policy,
+        (),
+        goals,
+        ChatConfig(),
+        pin_policy=policy,
         read_skill=lambda skill, titles: {"basic_ops": "基础操作正文", "rules_only": "纯规则正文"}[skill],
         read_tool_schema=_tool,
-    )
+        attempts=0,
+    ))
     assert new.session_id != original.session_id
     assert new.system.text == original.system.text
     assert [tool.function for tool in new.tools] == [native_tool]
@@ -90,65 +136,106 @@ def test_pin_keeps_required_docs_and_schemas_without_usage():
     assert any(isinstance(prompt, ToolCall) for prompt in original)
 
 
-def test_pin_evicts_unused_content_and_keeps_the_most_used_under_budget():
+def test_pin_keeps_all_used_assets_without_a_budget_or_minimum_frequency():
     original = Context()
+    large_doc = "detail " * 21000
     _load_skill(original, "hot", "高频正文")
-    _load_skill(original, "recent", "后来用过一次")
+    _load_skill(original, "once", large_doc)
     _load_skill(original, "cold", "从未使用")
+    for source in ("hot", "once", "cold"):
+        schema = _tool(source, "read")
+        _record(original, f"format-{source}", "load_external_tool", schema, schema)
+
     _use(original, "hot1", "hot", "read")
     _use(original, "hot2", "hot", "read")
-    _use(original, "recent1", "recent", "read")
+    _use(original, "once1", "once", "read")
 
-    hot_doc = TextPrompt("user", "# PIN · SKILL hot\n高频正文")
-    budget = estimate(Context(hot_doc))["input"]
-    _, first_prompt = compose_pin(original, policy=PinPolicy(optional_token_budget=budget))
-    assert "高频正文" in _text(first_prompt)
-    assert "后来用过一次" not in _text(first_prompt)
-    assert "从未使用" not in _text(first_prompt)
+    content = collect_pin_content(original)
+    assert content.skill_content == {
+        "hot": {"_preamble": "高频正文"},
+        "once": {"_preamble": large_doc},
+    }
+    assert content.tool_schema == {
+        name: {"read": _tool(name, "read")} for name in ("hot", "once")
+    }
 
 
-def test_pin_carries_successfully_loaded_assets_through_context_serialization(tmp_path):
+def test_pin_carries_successfully_loaded_assets_from_sqlite_history(tmp_path):
     source = Context()
     _load_skill(source, "external", "常用 SKILL 正文")
     _record(source, "loaded", "load_external_tool", _tool("external", "read"), _tool("external", "read"))
     _record(source, "failed", "load_external_tool", _tool("external", "write"), "工具不存在")
     _use(source, "first", "external", "read")
-    first, first_prompt = asyncio.run(compress(
-        source, (), AgentGoalManager(AgentStore(tmp_path)), ChatConfig(), attempts=0,
-    ))
+    store = AgentStore(tmp_path)
+    goals = AgentGoalManager(store)
+    event_data = {}
+    first, first_prompt = asyncio.run(compress(source, (), goals, ChatConfig(), event_data=event_data, attempts=0))
     assert len(first_prompt.prompts) == 1
+    merged = first_prompt.prompts[0]
+    text = merged.text
+    assert text.index("## 已读取的 SKILL 内容") < text.index("## 已读取的 Tool Schema")
+    expected_skill = {"external": {"_preamble": "常用 SKILL 正文"}}
+    expected_tool = {"external": {"read": _tool("external", "read")}}
+    assert _pin_block(text, "已读取的 SKILL 内容") == expected_skill
+    assert _pin_block(text, "已读取的 Tool Schema") == expected_tool
+    assert event_data["pin_content"] == {
+        "skill_content": expected_skill,
+        "tool_schema": expected_tool,
+        "object_tool_schema": {},
+    }
+    assert not merged.native
+    merged.text = "换了一份模板"
     first.append(first_prompt)
-    restored = Context.from_dict(first.to_dict(), {})
+    marker = AgentHistory(HistoryType.COMP_CONTEXT, event_data)
+    store.save_state(AgentSnapshot(
+        tasks={"pending": {}, "accomplished": {}}, events=[marker.to_dict()], context=first.to_dict(),
+    ))
+    snapshot = AgentStore(tmp_path).load_state()
+    restored = Context.from_dict(snapshot.context, {})
     pending = ToolCall("run_external_tool", "next", {"source_name": "external", "tool_name": "read"})
     restored.append(pending)
     events = [
+        AgentHistory.from_dict(snapshot.events[0]),
         AgentHistory(HistoryType.TASK_CREATE, {"call_id": "next", "function": "read_abcd"}),
     ]
-    second, next_prompt = compose_pin(restored, history=events)
+    second, next_prompt = asyncio.run(compress(restored, events, goals, ChatConfig(), attempts=0))
     assert "常用 SKILL 正文" in _text(next_prompt)
-    assert '"tool_name":"read"' in _text(next_prompt)
+    assert '"tool_name": "read"' in _text(next_prompt)
     assert "write" not in _text(next_prompt)
     second.append(next_prompt)
-    _, without_use = compose_pin(second)
-    assert not _text(without_use)
+    unused = collect_pin_content(second)
+    assert not unused.skill_content and not unused.tool_schema
 
 
-def test_pin_counts_registered_background_tasks_and_breaks_ties_by_recency():
+def test_pin_restores_old_asset_spans():
+    source = Context()
+    body = '# PIN · 工具格式 external/read\n{"source_name":"external","tool_name":"read","parameters":{}}'
+    archived = TextPrompt("user", f"旧窗口说明\n{body}")
+    archived.native[_PIN_ASSET_SPANS] = [(["tool", "external", "read"], len("旧窗口说明\n"), len(archived.text))]
+    source.append(archived)
+    _use(source, "use", "external", "read")
+
+    retained = collect_pin_content(source)
+    assert retained.tool_schema == {
+        "external": {"read": {"source_name": "external", "tool_name": "read", "parameters": {}}},
+    }
+
+
+def test_pin_retains_assets_used_by_visible_calls_and_registered_background_tasks():
     source = Context()
     _load_skill(source, "earlier", "先调用的说明")
     _load_skill(source, "background", "后调用的说明")
     _use(source, "visible", "earlier", "read")
     events = [AgentHistory(HistoryType.TASK_CREATE, {"function": "read_1234", "call_id": ""})]
-    latest_doc = TextPrompt("user", "# PIN · SKILL background\n后调用的说明")
-    budget = estimate(Context(latest_doc))["input"]
-    _, first_prompt = compose_pin(
+    content = collect_pin_content(
         source,
         history=events,
         tool_names={"read_1234": "background/read"},
-        policy=PinPolicy(optional_token_budget=budget),
     )
-    assert "后调用的说明" in _text(first_prompt)
-    assert "先调用的说明" not in _text(first_prompt)
+    assert content.skill_content == {
+        "earlier": {"_preamble": "先调用的说明"},
+        "background": {"_preamble": "后调用的说明"},
+    }
 
 
 def test_pin_keeps_one_method_schema_for_instances_of_the_same_class(tmp_path):
@@ -169,19 +256,25 @@ def test_pin_keeps_one_method_schema_for_instances_of_the_same_class(tmp_path):
         "object_id": first_id, "object_class_key": reader, "source_skill_name": "demo", "result": "ok",
     })
 
+    event_data = {}
     context, first = asyncio.run(compress(
-        source, (), AgentGoalManager(AgentStore(tmp_path)), ChatConfig(), attempts=0,
+        source, (), AgentGoalManager(AgentStore(tmp_path)), ChatConfig(), event_data=event_data, attempts=0,
     ))
     text = _text(first)
-    assert text.count("# PIN · 对象方法格式") == 1
+    assert text.count("## 已读取的对象工具 Schema") == 1
+    assert _pin_block(text, "已读取的对象工具 Schema") == {
+        "demo": {reader: {"read": _method_schema(second_id, reader, "同类的最新格式")["schema"]}},
+    }
+    assert _pin_block(text, "已读取的 Tool Schema") is None
     assert "同类的最新格式" in text and "对象来源说明" in text
-    assert all(value not in text for value in ("初次查询", "未使用类", "工具格式 demo/create", first_id, second_id))
+    assert all(value not in text for value in ("初次查询", "未使用类", first_id, second_id))
 
     context.append(first)
     restored = Context.from_dict(context.to_dict(), {})
-    _, carried = compose_pin(restored, history=[_method_task("background", reader)])
-    assert "同类的最新格式" in _text(carried)
-    assert not _text(compose_pin(restored)[1])
+    previous = PinContent(**event_data["pin_content"])
+    carried = collect_pin_content(restored, history=[_method_task("background", reader)], previous=previous)
+    assert carried.object_tool_schema["demo"][reader]["read"]["description"] == "同类的最新格式"
+    assert not collect_pin_content(restored, previous=previous).object_tool_schema
 
 
 def test_pin_recovers_method_lookup_result_from_finished_task_on_overflow():
@@ -194,17 +287,17 @@ def test_pin_recovers_method_lookup_result_from_finished_task_on_overflow():
         "call_id": "lookup", "function": "lookup_registered", "status": "DONE",
         "results": {"result": schema},
     })
-    _, first = compose_pin(
+    first = collect_pin_content(
         source,
         history=[lookup, _method_task("read", reader)],
         tool_names={"lookup_registered": "object_tools/get_object_method_schema"},
     )
-    assert "查询结果尚未提交" in _text(first)
+    assert first.object_tool_schema == {"demo": {reader: {"read": schema["schema"]}}}
 
-    _, unused = compose_pin(
+    unused = collect_pin_content(
         source, history=[lookup], tool_names={"lookup_registered": "object_tools/get_object_method_schema"},
     )
-    assert not _text(unused)
+    assert not unused.object_tool_schema
 
 
 def test_compressor_assembles_pin_without_a_summary_model(tmp_path):

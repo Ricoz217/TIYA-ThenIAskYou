@@ -203,7 +203,7 @@ class AgentRefold:
 
         else:
             step = next(step for step in goal.steps if step.id == step_id)
-            yield _json({"goal_id": goal.id, **asdict(step), "tasks": [link.task_id for link in links]})
+            yield _json({"goal_id": goal.goal_id, **asdict(step), "tasks": [link.task_id for link in links]})
 
         for link in links:
             record = self._task_record(link.task_id, tasks)
