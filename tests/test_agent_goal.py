@@ -8,12 +8,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from TIYA.agent import agent as agent_module
+from TIYA.agent import agent_runtime, agent_structure
 from TIYA.agent.agent import BaseAgent
-from TIYA.agent.agent_goal import AgentGoalManager, GoalStatus
+from TIYA.agent_tools.goal.tools.agent_goal import AgentGoalManager, GoalStatus
 from TIYA.agent.agent_store import AgentSnapshot, AgentStore
 from TIYA.agent.agent_skill import SkillManager
 from TIYA.agent.agent_structure import AgentHistoryManager, AgentTask, AgentTaskQueue
-from TIYA.config import BASE_SKILL_DIR
+from TIYA.config import BASE_SKILL_DIR, DEFAULT_SETTING
 from TIYA.llm.tool_schema import build_tool_payloads
 
 
@@ -82,6 +83,44 @@ def test_goal_can_record_an_overall_result_without_any_steps(tmp_path) -> None:
         assert completed["result"] == "安排无变更"
         assert completed["steps"] == []
         assert await manager.get_goal(goal_id) == completed
+
+    asyncio.run(run())
+
+
+def test_goal_operations_mark_the_agent_timeline(tmp_path, monkeypatch) -> None:
+    settings = SimpleNamespace(Agent=SimpleNamespace(**DEFAULT_SETTING["Agent"]))
+    for module in (agent_module, agent_runtime, agent_structure):
+        monkeypatch.setattr(module, "SETTING_CFG", settings)
+
+    monkeypatch.setattr(agent_module, "WebSearch", SimpleNamespace)
+
+    async def run() -> None:
+        agent = BaseAgent("test", tmp_path)
+        goals = agent._goals
+        goal_id = await goals.create_goal("排查上传失败", "核对日志")
+        first_step_id = (await goals.get_goal(goal_id))["steps"][0]["id"]
+        agent._history.user_ask({"message": "再做一次复测"})
+        moved = await goals.move_on(goal_id, "复测", "日志已确认")
+        await goals.set_goal_status(goal_id, "WAITING")
+        await goals.set_goal_status(goal_id, "DONE", "复测成功")
+        await goals.set_goal_status(goal_id, "DONE", "补充结果")
+        await goals.set_goal_status(goal_id, "ACTIVE")
+        await goals.set_goal_status(goal_id, "CANCELED")
+        with pytest.raises(ValueError, match="不存在"):
+            await goals.move_on("missing", "复测")
+
+        empty_id = await goals.create_goal("等待后续安排")
+        agent._store.save_state(agent._persistence_snapshot())
+        events = agent._store.load_state().events
+        assert [(event["event_type"], event["event_id"], event["event_data"]) for event in events] == [
+            ("GOAL", goal_id, {"action": "CREATE", "step_id": first_step_id}),
+            ("USER_ASK", "", {"message": "再做一次复测"}),
+            ("GOAL", goal_id, {"action": "STEP_START", "step_id": moved["new_step"]["id"]}),
+            ("GOAL", goal_id, {"action": "CLOSE", "step_id": None}),
+            ("GOAL", goal_id, {"action": "CLOSE", "step_id": None}),
+            ("GOAL", empty_id, {"action": "CREATE", "step_id": None}),
+        ]
+        await agent.control.close()
 
     asyncio.run(run())
 
@@ -290,6 +329,7 @@ def test_list_active_goals_returns_all_active_and_waiting_goals(tmp_path) -> Non
             "target": "等待确认",
             "status": GoalStatus.WAITING,
             "working_on": "等待对方回复",
+            "result": None,
         }
 
     asyncio.run(run())

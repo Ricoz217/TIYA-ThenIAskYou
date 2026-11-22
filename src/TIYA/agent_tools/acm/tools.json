@@ -1,0 +1,20 @@
+{
+  "tools_setting": {
+    "set_note": {
+      "wait": true,
+      "callback": "CALL"
+    },
+    "delete_note": {
+      "wait": true,
+      "callback": "CALL"
+    },
+    "read_note": {
+      "wait": true,
+      "callback": "CALL"
+    },
+    "clear_note": {
+      "wait": true,
+      "callback": "CALL"
+    }
+  }
+}

@@ -776,6 +776,7 @@ class PrivateChatAgent(BaseAgent):
             data_path=host.data_path,
             llm_preset=llm_preset,
             agent_name=agent_name,
+            agent_level="private_chat",
             system_prompt=PROMPTS_DIR / "private_chat_system",
             control_timeout=control_timeout,
             logger=logger or _log,
@@ -821,6 +822,9 @@ class PrivateChatAgent(BaseAgent):
             role="user",
         )
         source = BASE_SKILL_DIR / "private_chat"
+        if not self._skills.allows_skill(source):
+            return
+
         registrations = (
             (self.get_single_message, "获取一条私聊消息"),
             (self.get_time_interval_messages, "获取时间段内私聊消息"),
@@ -1002,7 +1006,7 @@ class PrivateChatAgent(BaseAgent):
         new_prompt: Prompts | None = None,
         old_messages_count: int | None = None,
     ) -> Prompts:
-        pinned = self._get_compress_context_pinned()
+        pinned = self._get_legacy_compress_context_pinned()
         suffix = self._detach_tool_calls_for_context_reset("PrivateChatAgent 刷新 Context")
         images: list[ImagePrompt] = []
         request: TextPrompt | None = None

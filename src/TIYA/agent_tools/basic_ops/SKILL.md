@@ -1,7 +1,6 @@
 ---
 name: basic_ops
-description: >-
-  操作当前 Agent 的 TEMP 工作区和共享文件缓存。用于列目录、读写和编辑文件、移动或复制文件、下载资源、查看图片，以及在启用终端时运行命令并读取输出。
+description: 提供 Agent 对文件的基础操作能力，包括下载文件与 SHELL。在整个 Agent 运行过程中按需使用。
 compatibility: 在 TIYA 中使用。终端能力取决于当前 Agent 的配置。
 metadata:
   version: "0.1.0"
@@ -14,6 +13,7 @@ metadata:
 1. 先调用 `load_external_tool`，传入 `source_name="basic_ops"` 和所需的 `tool_name`，取得参数格式。
 2. 用 `run_external_tool` 调用同一个工具，把参数放进 `arguments`。收到创建任务的回执后，从后续工具结果取返回值。
 3. 每个 Agent 会分配一个独立工作区，文件工具以 `.` 表示工作区根目录。
+
 
 ## 文件工具
 
@@ -29,6 +29,7 @@ metadata:
 | 共享缓存的存入、导出 | `add_cache_file` 将工作区文件存入共享缓存并返回 `hash_name`。`export_cache_file` 按 `hash_name` 导出并返回工作区相对路径。 |
 
 `list_dir`、`rg`、`read_file` 返回 `truncated=true` 时，当前结果只包含一部分内容。
+
 
 ### edit_file 使用示例
 
@@ -77,6 +78,7 @@ metadata:
   PowerShell 处理具体路径时用 `-LiteralPath`，路径含空格时加引号。  
   禁止把 `.`、`./`、`..`、`/workspace`、`/`、`\` 或盘符根目录（如 `C:\`）作为递归删除目标，也不要用通配符代替待删除的目标。  
   路径未确认时，改用文件工具核对。
+
 
 ### 会话操作
 

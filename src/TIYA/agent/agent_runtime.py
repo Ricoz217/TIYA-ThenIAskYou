@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from TIYA.agent.agent_structure import AgentTaskQueue, AgentTask
 
 _log = get_logger()
+task_goal_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("task_goal_id", default=None)
 
 class RetryLimitError(Exception):
     """任务重试超出限制"""
@@ -58,6 +59,7 @@ class Worker:
                 task.set_running()
                 timeout = task.timeout if task.timeout > 0 else self._timeout
                 token = self._host.manager.task_context.set(self.current_task)  # 设置上下文
+                goal_token = task_goal_id.set(task.goal_id)
                 function = next(iter(task.function.values()))
                 task.attempt += 1
                 try:
@@ -112,6 +114,7 @@ class Worker:
 
                 finally:
                     self._task_done(task)
+                    task_goal_id.reset(goal_token)
                     self._host.manager.task_context.reset(token)
                     await self._host.manager.notify_once()
 

@@ -12,6 +12,7 @@ from TIYA.executor import AGENT_EXECUTOR
 
 if TYPE_CHECKING:
     from TIYA.agent.agent_store import AgentStore
+    from TIYA.agent.agent_structure import AgentHistoryManager
 
 
 class GoalStatus(StrEnum):
@@ -61,6 +62,7 @@ class GoalSummary:
     target: str
     status: GoalStatus
     working_on: str | None
+    result: str | None = None
 
 
 @dataclass(slots=True)
@@ -125,6 +127,7 @@ class GoalSummaryResult(TypedDict):
     target: str
     status: GoalStatus
     working_on: str | None
+    result: str | None
 
 
 class _GoalOverviewResult(TypedDict):
@@ -170,6 +173,7 @@ def _to_goal_summary(goal: GoalSummary) -> GoalSummaryResult:
         "target": goal.target,
         "status": goal.status,
         "working_on": goal.working_on,
+        "result": goal.result,
     }
 
 
@@ -188,8 +192,11 @@ def _to_goal_info(goal: Goal) -> _GoalInfoResult:
 class AgentGoalManager:
     """Goal SKILL 的工具入口，后台访问 AgentStore，返回可发送给模型的字典。"""
 
-    def __init__(self, store: AgentStore):
+    def __init__(self, store: AgentStore, history: AgentHistoryManager | None = None):
         self._store = store
+        self._history = history
+        # 同一 Agent 的 Goal 写入和打标按同一个顺序完成。
+        self._write_lock = asyncio.Lock()
 
     async def create_goal(self, target: str, working_on: str | None = None) -> str:
         """
@@ -199,7 +206,12 @@ class AgentGoalManager:
         :return: goal_id。
         """
         goal = Goal.create(target, working_on)
-        await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, self._store.insert_goal, goal)
+        async with self._write_lock:
+            await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, self._store.insert_goal, goal)
+            if self._history is not None:
+                step_id = goal.steps[0].id if goal.steps else None
+                self._history.goal_event("CREATE", goal.id, step_id)
+
         return goal.id
 
     async def list_goals(
@@ -253,7 +265,11 @@ class AgentGoalManager:
         :return: 操作结果字典
         """
         step = GoalStep.create(working_on)
-        goal = await self._update_goal(goal_id, lambda goal: goal.move_on(step, result))
+        async with self._write_lock:
+            goal = await self._update_goal(goal_id, lambda goal: goal.move_on(step, result))
+            if self._history is not None:
+                self._history.goal_event("STEP_START", goal_id, step.id)
+
         task_ids = _task_ids_by_step(goal)
         return {
             "prev_step": _to_step_result(goal.steps[-2], task_ids) if len(goal.steps) > 1 else None,
@@ -274,7 +290,19 @@ class AgentGoalManager:
         :return: 操作结果字典
         """
         next_status = GoalStatus(status)
-        goal = await self._update_goal(goal_id, lambda goal: goal.set_status(next_status, result))
+        closed = False
+
+        def update(goal: Goal) -> None:
+            nonlocal closed
+            previous_status = goal.status
+            goal.set_status(next_status, result)
+            closed = previous_status not in CLOSED_GOAL_STATUSES and next_status in CLOSED_GOAL_STATUSES
+
+        async with self._write_lock:
+            goal = await self._update_goal(goal_id, update)
+            if closed and self._history is not None:
+                self._history.goal_event("CLOSE", goal_id)
+
         return _to_goal_info(goal)
 
     async def _update_goal(self, goal_id: str, update: Callable[[Goal], None]) -> Goal:

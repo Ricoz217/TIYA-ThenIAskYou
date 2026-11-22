@@ -13,7 +13,7 @@ import asyncio
 
 from functools import reduce, wraps
 from itertools import count
-from math import ceil, isfinite
+from math import isfinite
 from operator import or_
 from dataclasses import dataclass
 from types import UnionType
@@ -32,6 +32,7 @@ from typing import (
     is_typeddict,
 )
 
+from TIYA.agent.agent_runtime import task_goal_id
 from TIYA.time_id import next_time_id
 from TIYA.config import SETTING_CFG
 from TIYA.executor import AGENT_EXECUTOR
@@ -98,6 +99,7 @@ class ObjectProxy:
     renewal_time: float
     ttl: float
     object_id: str
+    default_goal_id: str | None = None
 
     @property
     def object(self) -> type | None:
@@ -109,10 +111,11 @@ class ObjectProxy:
 
     @property
     def class_name(self) -> str | None:
-        if self.expired():
+        obj = self.object
+        if obj is None:
             return None
 
-        return self._hook_object.__name__
+        return type(obj).__name__
 
     def expire_at_timestamp(self) -> float:
         return self.renewal_time + self.ttl
@@ -467,6 +470,7 @@ class AgentObjectToolManager:
             renewal_time=now,
             ttl=SETTING_CFG.Agent.DefaultHookObjectTTL,
             object_id=object_id,
+            default_goal_id=task_goal_id.get(),
         )
         self._object_identity_mapping[identity] = object_id
         heapq.heappush(self._ttl_heap, (proxy.expire_at_timestamp(), next(self.COUNTER), object_id))
@@ -571,27 +575,19 @@ class AgentObjectToolManager:
         return True
 
     @staticmethod
-    def _get_attributes_and_methods(obj: type) -> tuple[list[str], list[str]]:
-        """返回两个列表 [属性名], [方法名]"""
+    def _get_attribute_names(obj: object) -> list[str]:
+        """静态获取公开属性名，避免执行属性的 getter。"""
         attributes = []
-        methods = []
         for name, raw in inspect.getmembers_static(obj):
             if name.startswith('_'):
                 continue
 
-        if isinstance(raw, property):
-            attributes.append(raw)
+            if isinstance(raw, (staticmethod, classmethod)) or inspect.isroutine(raw):
+                continue
 
-        elif isinstance(raw, (staticmethod, classmethod)):
-            methods.append(name)
-
-        elif inspect.isroutine(raw):
-            methods.append(name)
-
-        else:
             attributes.append(name)
 
-        return attributes, methods
+        return attributes
 
     def _drain_expired_object(self):
         """回收已经过期的对象"""
@@ -639,6 +635,7 @@ class AgentObjectToolManager:
             if inspect.iscoroutinefunction(close):
                 await close()
             else:
+                # noinspection PyTypeChecker
                 result = await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, close)
                 if inspect.isawaitable(result):
                     await result
@@ -792,27 +789,34 @@ class AgentObjectToolManager:
 
     def get_object_info(self, object_id: str) -> _ObjectInfoResult:
         """
-        获取指定对象详细信息. 其中 `attributes` 代表属性名，`methods` 代表对象方法名，
-        使用对应工具时应采取里面明确给出的名字.
+        获取指定对象的公开属性名和已注册的方法名，查询成功后续期。
         :param object_id: 对象id.
         :return: 成功: 对象详细信息的字典; 失败： 抛出对应异常
         """
         proxy = self._get_object_proxy(object_id)
-        if proxy.object is None:
+        obj = proxy.object
+        if obj is None:
             raise ObjectToolProxyNotFoundError(object_id)
 
-        attributes, methods = self._get_attributes_and_methods(proxy.object)
+        obj_class = type(obj)
+        attributes = self._get_attribute_names(obj)
+        directory = self._method_catalogs.get(proxy.source_skill_name, {}).get(obj_class)
+        methods = []
+        if directory is not None:
+            methods = sorted(name for name in directory.methods if not name.startswith('_'))
+
         now = time.time()
-        proxy.renew(now)
-        return _ObjectInfoResult(
+        result = _ObjectInfoResult(
             object_id=object_id,
-            object_class_name=proxy.class_name,
+            object_class_name=obj_class.__name__,
             source_skill_name=proxy.source_skill_name,
             source_tool_name=proxy.source_method_name,
-            expired_at=proxy.expire_at(),
+            expired_at=timestamp2text(now + proxy.ttl),
             attributes=attributes,
             methods=methods
         )
+        proxy.renew(now)
+        return result
 
     def get_object_method_schema(self, object_id: str, method_name: str) -> _ObjectToolSchemaResult:
         """

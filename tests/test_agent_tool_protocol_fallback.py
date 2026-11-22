@@ -49,7 +49,7 @@ class TestAgentToolProtocolFallback(unittest.TestCase):
         self.assertEqual(task.status, TaskStatus.RUNNING)
         self.assertIn('"task_id": "task-1"', notice)
         self.assertIn('"call_id": "call-1"', notice)
-        self.assertIn("get_task_data", notice)
+        self.assertIn("get_task_info", notice)
 
     def test_both_compress_implementations_detach_native_tool_protocol(self):
         base_source = inspect.getsource(BaseAgent.compress_context)

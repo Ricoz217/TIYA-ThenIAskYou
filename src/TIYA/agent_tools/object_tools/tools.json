@@ -1,0 +1,12 @@
+{
+  "tools_setting": {
+    "get_active_object_list": {"wait": true, "callback": "CALL"},
+    "get_object_info": {"wait": true, "callback": "CALL"},
+    "get_object_method_schema": {"wait": true, "callback": "CALL"},
+    "get_attr": {"wait": true, "callback": "CALL"},
+    "set_attr": {"wait": true, "callback": "CALL"},
+    "renew_object": {"wait": true, "callback": "CALL"},
+    "kill_object": {"wait": true, "callback": "CALL"},
+    "kill_object_many": {"wait": true, "callback": "CALL"}
+  }
+}

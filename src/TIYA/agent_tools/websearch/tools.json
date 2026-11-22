@@ -1,4 +1,5 @@
 {
+  "agent_levels": ["private_chat"],
   "tools_setting": {
     "search": {"wait": false, "callback": "ALWAYS"},
     "url_map": {"wait": false, "callback": "ALWAYS"},

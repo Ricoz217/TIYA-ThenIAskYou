@@ -876,14 +876,12 @@ def test_basic_ops_registers_directly_and_protects_the_packaged_skill(tmp_path, 
 
     source = Path(runtime.__file__).parents[1]
     agent._skills.initiate()
-    for name in ("basic_ops", "group_chat", "private_chat", "skill_installer", "websearch"):
+    for name in ("basic_ops", "skill_installer", "websearch"):
         assert agent._skills.skills[name].root == source.parent / name
 
     settings = agent._skills.tools_default_setting
     assert settings["basic_ops"]["read_image"] == {"wait": False, "callback": "CALL"}
     assert settings["basic_ops"]["ShellSession.read_output"] == {"wait": False, "callback": "CALL"}
-    assert settings["group_chat"]["mute"] == {"wait": True, "callback": "NEVER"}
-    assert settings["private_chat"]["query_memory"] == {"wait": False, "callback": "ALWAYS"}
     assert settings["skill_installer"]["install_skill"] == {"wait": True, "callback": "CALL"}
     assert settings["websearch"]["search"] == {"wait": False, "callback": "ALWAYS"}
 

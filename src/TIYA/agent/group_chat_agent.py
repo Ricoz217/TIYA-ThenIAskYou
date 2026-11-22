@@ -849,6 +849,7 @@ class GroupChatAgent(BaseAgent):
             data_path=host.data_path,
             llm_preset=llm_preset,
             agent_name=agent_name,
+            agent_level="group_chat",
             system_prompt=PROMPTS_DIR / r"group_chat_system",
             control_timeout=control_timeout,
             logger=logger
@@ -927,6 +928,9 @@ class GroupChatAgent(BaseAgent):
 
         # 注册 group_chat SKILL 的 Tools
         source = BASE_SKILL_DIR / "group_chat"
+        if not self._skills.allows_skill(source):
+            return
+
         self.register_function(
             self.get_single_message,
             source=source,
@@ -1052,7 +1056,7 @@ class GroupChatAgent(BaseAgent):
 
     # 覆写压缩流程
     async def compress_context(self, new_prompt: Prompts = None, old_messages_count: int = None) -> Prompts:
-        pinned = self._get_compress_context_pinned()
+        pinned = self._get_legacy_compress_context_pinned()
         suffix = self._detach_tool_calls_for_context_reset("GroupChatAgent 刷新 Context")
         suffix_image = []
         group_name = self._host.group_name

@@ -15,6 +15,8 @@ import asyncio
 import contextvars
 import weakref
 from typing import Callable, Awaitable, Any, TYPE_CHECKING, Literal, TypedDict, get_type_hints
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from hashlib import blake2b
 from functools import partial
@@ -28,24 +30,26 @@ from TIYA.utils import debug
 from TIYA.agent.agent_prompt import AgentPrompt
 from TIYA.agent.agent_structure import (AgentTask, AgentScheTask, AgentTaskQueue, AgentHistoryManager, AgentContext,
                                         AgentHistory, Trigger, AgentScheTaskManage, _ts_done, SubTaskError,
-                                        translate_task_status, CallbackMode, SummaryHint)
-from TIYA.agent.agent_structure import HistoryType as HT
-from TIYA.agent.agent_runtime import AgentWorkerManager
-from TIYA.agent.agent_goal import AgentGoalManager
+                                        translate_task_status, CallbackMode)
+from TIYA.agent.agent_runtime import AgentWorkerManager, task_goal_id
+from TIYA.agent.agent_context_compression import compress as compress_agent_context
+from TIYA.agent.agent_context_pin import PinPolicy, compose_pin
 from TIYA.agent.agent_store import AgentSnapshot, AgentStore
 from TIYA.agent.agent_skill import ObjectToolsMethods, SkillManager
 from TIYA.agent.agent_object_tool import (
     _ObjectExecuteResult, ObjectReturnContract, ObjectToolError, ObjectToolAttributeError,
     ObjectToolProxyNotFoundError, ObjectToolRegistrationError, ObjectToolReturnTypeError,
 )
-from TIYA.agent.web_search import WebSearch
+# from TIYA.agent.web_search import WebSearch
+from TIYA.agent_tools.acm.tools.agent_acm import AgentACM, prepare_acm_prompt
 from TIYA.agent_tools.basic_ops.tools.runtime import BasicOps, TerminalMode
 from TIYA.agent_tools.basic_ops.tools.shell import ShellSession
+from TIYA.agent_tools.goal.tools.agent_goal import AgentGoalManager
 from .agent_scheduler import AsyncSchedulerManager, _AGENTS
 from TIYA.time_id import next_time_id
 from TIYA.LLM_connect import (Chat, Prompts, Context, ContextOverflowError, ContextEmptyError,
                               ToolCall, TextPrompt, build_tool_payloads, ToolInput, SystemPrompt,
-                              ToolResponse, ImagePrompt, parse_llm_setting)
+                              ToolResponse, parse_llm_setting)
 
 
 if TYPE_CHECKING:
@@ -81,6 +85,8 @@ class _ToolEvent(TypedDict):
 
 class BaseAgent:
     """Agent基类，不实现任何业务逻辑"""
+    pin_policy: PinPolicy | None = None
+    _acm: AgentACM | None = None
     _TOOL_EVENT_LIMIT = 64
     _TOOL_EVENT_BYTES = 16 * 1024
     _TOOL_EVENT_BATCH_BYTES = 24 * 1024
@@ -124,7 +130,7 @@ class BaseAgent:
         # 数据结构
         self._history = AgentHistoryManager()
         self._store = AgentStore(self._data_path)
-        self._goals = AgentGoalManager(self._store)
+        self._goals = AgentGoalManager(self._store, self._history)
         self._task_queue = AgentTaskQueue()
         self._schedule_tasks = AgentScheTaskManage()
         self._context = AgentContext()
@@ -135,7 +141,7 @@ class BaseAgent:
             self.register_function,
             self.uninstall_tools_source,
         )
-        self._websearch = WebSearch()
+        # self._websearch = WebSearch()
         # noinspection PyTypeChecker
         self._basic_ops = BasicOps(
             self._skills.temp_dir, self._terminal_mode, self.enqueue_tool_event,
@@ -411,7 +417,6 @@ class BaseAgent:
 
         await self.before_initiate()
         self._load_internal_tools()
-        self._tools_input()
         self._load_baseline_prompt()
         if not initiate_prompt:
             if not self._initiate_prompts:
@@ -420,14 +425,16 @@ class BaseAgent:
         else:
             self.add_initiate_prompts(initiate_prompt)
 
-        await self.edit_system_prompt(system_prompt)
         self._load_prompt()
         self._skills.initiate()
         self._load_basic_ops()
         self._load_goal_skill()
-        self._load_websearch()
+        await self._load_acm_skill()
+        # self._load_websearch()
         await self._load_state()
         self.control.replace_context(self._context.current_window)
+        self._tools_input()
+        await self.edit_system_prompt(system_prompt)
         await self._scheduler.start(self._functions)
         self._update_scheduled_tasks()
         if not self._last_call_ids:
@@ -439,21 +446,23 @@ class BaseAgent:
         await self._send_initiate_post()
 
     def _load_internal_tools(self):
-        self.register_function(
-            self.create_task,
-            display_name="创建普通任务"
-        ), self.register_function(
+        (
+        #     self.register_function(
+        #     self.create_task,
+        #     display_name="创建普通任务"
+        # ),
+         self.register_function(
             self.create_schedule_task,
             display_name="创建定时任务"
         ), self.register_function(
             self.cancel_schedule_task,
             display_name="取消定时任务"
         ), self.register_function(
-            self.list_tasks_status,
+            self.list_tasks,
             display_name="获取任务列表"
         ), self.register_function(
-            self.get_task_data,
-            display_name="获取任务数据"
+            self.get_task_info,
+            display_name="获取任务详情"
         ), self.register_function(
             self.list_external_tools,
             display_name="获取外部工具"
@@ -464,9 +473,9 @@ class BaseAgent:
             self.run_external_tool,
             display_name="调用外部工具"
         ), self.register_function(
-            self.notepad,
-            display_name="记事本"
-        ),
+            self.memorandum,
+            display_name="备忘录"
+        ),)
         self.register_function(self.object_method_executor, display_name="执行对象方法")
         self.register_function(
             self._empty_tool,
@@ -477,21 +486,21 @@ class BaseAgent:
             nickname=_PARAMS_ERROR
         )
 
-        self.tools[self.create_task.__name__] = self.create_task
+        # self.tools[self.create_task.__name__] = self.create_task
         self.tools[self.create_schedule_task.__name__] = self.create_schedule_task
         self.tools[self.cancel_schedule_task.__name__] = self.cancel_schedule_task
-        self.tools[self.list_tasks_status.__name__] = self.list_tasks_status
-        self.tools[self.get_task_data.__name__] = self.get_task_data
+        self.tools[self.list_tasks.__name__] = self.list_tasks
+        self.tools[self.get_task_info.__name__] = self.get_task_info
         self.tools[self.list_external_tools.__name__] = self.list_external_tools
         self.tools[self.load_external_tool.__name__] = self.load_external_tool
         self.tools[self.run_external_tool.__name__] = self.run_external_tool
-        self.tools[self.notepad.__name__] = self.notepad
+        self.tools[self.memorandum.__name__] = self.memorandum
         self.tools[self.object_method_executor.__name__] = self.object_method_executor
 
     def _tools_input(self):
-        tools = [ToolInput(tool) for tool in self.tools.values()]
+        existing = {tool.function_name for tool in self.control.tools}
+        tools = [ToolInput(tool) for name, tool in self.tools.items() if name not in existing]
         self.control.add_tools(tools)
-        self._context.current_window.extend(tools)
 
     def _check_initiate(self) -> bool:
         for tool in self.control.context.tools:  # type: ToolInput
@@ -587,14 +596,14 @@ class BaseAgent:
             snapshot = self._persistence_snapshot(save_context_history=save_context_history)
             await self._run_store_write(self._save_snapshot, snapshot)
 
-    async def _run_store_write(self, write: Callable, *args) -> None:
+    async def _run_store_write(self, write: Callable, *args):
         future = asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, write, *args)
-        await self._wait_for_persistence(future)
+        return await self._wait_for_persistence(future)
 
     @staticmethod
-    async def _wait_for_persistence(future: asyncio.Future) -> None:
+    async def _wait_for_persistence(future: asyncio.Future):
         try:
-            await asyncio.shield(future)
+            return await asyncio.shield(future)
 
         except asyncio.CancelledError:
             # 工作线程中的事务仍在执行，收尾后才能释放 Agent 保存锁。
@@ -686,32 +695,57 @@ class BaseAgent:
             self.register_function(function, source=source / "tools", source_name=skill.name, display_name=name)
             skill.tools[name] = function
 
-    def _load_websearch(self):
-        source = BASE_SKILL_DIR / "websearch"
-        self.register_function(
-            self._websearch.search,
-            source=source,
-            source_name="websearch",
-            display_name="WebSearch"
-        )
-        self.register_function(
-            self._websearch.extract,
-            source=source,
-            source_name="websearch",
-            display_name="WebCrawl"
-        )
-        self.register_function(
-            self._websearch.url_map,
-            source=source,
-            source_name="websearch",
-            display_name="WebMap"
-        )
-        self.register_function(
-            self._websearch.raw_crawl,
-            source=source,
-            source_name="websearch",
-            display_name="RawCrawl"
-        )
+    async def _load_acm_skill(self) -> None:
+        source = BASE_SKILL_DIR / "acm"
+        skill = self._skills.skills.get(source.name)
+        if skill is None or skill.root != source:
+            return
+
+        acm = AgentACM(self._data_path)
+        try:
+            await acm.load()
+
+        except (OSError, ValueError) as exc:
+            self._logger.warning(f"{self._log_prefix()} ACM 加载失败: {exc}")
+            return
+
+        self._acm = acm
+        for function in (acm.set_note, acm.delete_note, acm.read_note, acm.clear_note):
+            name = function.__name__
+            self.register_function(function, source=source / "tools", source_name=skill.name, display_name=name)
+            skill.tools[name] = function
+
+    # 旧版 WebSearch 不再使用
+    # def _load_websearch(self):
+    #     source = BASE_SKILL_DIR / "websearch"
+    #     skill = self._skills.skills.get(source.name)
+    #     if skill is None or skill.root != source:
+    #         return
+    #
+    #     self.register_function(
+    #         self._websearch.search,
+    #         source=source,
+    #         source_name="websearch",
+    #         display_name="WebSearch"
+    #     )
+    #     self.register_function(
+    #         self._websearch.extract,
+    #         source=source,
+    #         source_name="websearch",
+    #         display_name="WebCrawl"
+    #     )
+    #     self.register_function(
+    #         self._websearch.url_map,
+    #         source=source,
+    #         source_name="websearch",
+    #         display_name="WebMap"
+    #     )
+    #     self.register_function(
+    #         self._websearch.raw_crawl,
+    #         source=source,
+    #         source_name="websearch",
+    #         display_name="RawCrawl"
+    #     )
 
     async def _restore_last_checkpoint(self) -> None:
         if not self._initiated:
@@ -977,7 +1011,7 @@ class BaseAgent:
 
         return result
 
-    def _detach_tool_calls_for_context_reset(self, reason: str) -> str:
+    def _detach_tool_calls_for_context_reset(self, reason: str, *, preview: bool = False) -> str:
         """解除即将失效的原生 ToolCall 关联，同时保留后台任务。"""
         if not self._last_call_ids:
             return ""
@@ -1002,17 +1036,19 @@ class BaseAgent:
                 "status": status
             })
 
-        self._last_call_ids.clear()
-        self._logger.warning(
-            f"Context即将变更，已解除 {len(detached_tasks)} 个未结算 ToolCall 的原生响应关联"
-        )
+        if not preview:
+            self._last_call_ids.clear()
+            self._logger.warning(
+                f"Context即将变更，已解除 {len(detached_tasks)} 个未结算 ToolCall 的原生响应关联"
+            )
+
         payload = json.dumps(detached_tasks, ensure_ascii=False, indent=2)
         return (
             "# Context 更换时解除的 TOOL CALL\n\n"
             f"原因：{reason}\n\n"
             "以下 ToolCall 的原生 ToolResponse 通道已经失效，但后台任务没有被取消。"
             "不要继续等待旧 ToolResponse；需要结果时请调用 "
-            "`get_task_data(task_id, wait=False)`，也可以先调用 `list_tasks_status` 查看状态。\n\n"
+            "`get_task_info(task_id, wait=False)`，也可以先调用 `list_tasks` 查看状态。\n\n"
             f"```json\n{payload}\n```\n\n---\n\n"
         )
 
@@ -1097,7 +1133,17 @@ class BaseAgent:
             while response is None and retry <= self.control_retry_limit and not self._suspending:
                 retry += 1
                 try:
-                    request_prompts = prompts + image_batch if image_count else prompts
+                    request_prompts = prompts
+                    if self._acm is not None:
+                        acm = prepare_acm_prompt(
+                            await self.control.get_context(), self._acm.snapshot(), pending=prompts,
+                        )
+                        if acm is not None:
+                            request_prompts = Prompts(prompts, acm)
+
+                    if image_count:
+                        request_prompts += image_batch
+
                     _log.debug(str(request_prompts))
                     response = await self.control.ask(request_prompts, timeout=self.control_timeout)
                     if response is None and not self._can_retry_communication(self.control):
@@ -1313,21 +1359,44 @@ class BaseAgent:
             callback=CallbackMode(callback),
             is_wait=wait
         )
-        await self.task_runner.adjust_worker()
-        if goal_id is not None:
-            async with self._persistence_lock:
-                dispatch = asyncio.create_task(self._queue_goal_task(goal_id, new_task))
-                await self._wait_for_persistence(dispatch)
-
-        else:
-            await self._task_queue.add(new_task)
-            self._history.task_create(new_task.to_dict(), new_task.id)
-
+        await self._enqueue_task(new_task, goal_id=goal_id)
         return new_task
 
-    async def _queue_goal_task(self, goal_id: str, task: AgentTask) -> None:
+    async def _enqueue_task(
+            self,
+            task: AgentTask,
+            *,
+            goal_id: str | None,
+            persist_pending: bool = True,
+            allow_unbound: bool = False,
+    ) -> None:
+        await self.task_runner.adjust_worker()
+        if goal_id is None:
+            await self._task_queue.add(task)
+            self._history.task_create(task.to_dict(), task.id)
+            return
+
+        async with self._persistence_lock:
+            dispatch = asyncio.create_task(
+                self._queue_goal_task(goal_id, task, persist_pending, allow_unbound)
+            )
+            await self._wait_for_persistence(dispatch)
+
+    async def _queue_goal_task(
+            self,
+            goal_id: str,
+            task: AgentTask,
+            persist_pending: bool,
+            allow_unbound: bool,
+    ) -> None:
+        task.goal_id = goal_id
         payload = task.to_dict()
-        await self._run_store_write(self._store.bind_goal_task, goal_id, task.id, payload)
+        bind = partial(self._store.bind_goal_task, allow_unbound=allow_unbound)
+        bound = await self._run_store_write(bind, goal_id, task.id, payload if persist_pending else None)
+        if not bound:
+            task.goal_id = None
+            payload.pop("goal_id", None)
+
         await self._task_queue.add(task)
         self._history.task_create(payload, task.id)
 
@@ -1559,6 +1628,7 @@ class BaseAgent:
         try:
             while task.attempt < max_attempts:
                 token = self._task_queue.task_context.set(task.id)
+                goal_token = task_goal_id.set(task.goal_id)
                 try:
                     task.set_running()
                     task.attempt += 1
@@ -1597,6 +1667,7 @@ class BaseAgent:
                     return
 
                 finally:
+                    task_goal_id.reset(goal_token)
                     self._task_queue.task_context.reset(token)
 
             task_name = task.name if task.name else task.id
@@ -1722,777 +1793,82 @@ class BaseAgent:
         await self.control.stop_one()
         self.event.set()
 
-    def _reverse_call_name(self, call_name: str):
-        lookup_mapping = {}
-        for source in self._skills.skills.values():
-            lookup_mapping.update(source.tools_name_mapping)
-
-        function_name = lookup_mapping.get(call_name, "")
-
-        if not function_name:
-            function_name = call_name
-
-        return function_name
-
     def _get_call_name(self, tool_name: str, source_name: str) -> str:
         call_name = self._functions_source_mapping.get(tool_name, {}).get(source_name, "#NO_MATCH")
         return call_name
 
-    def _summary_mapping(self, key_step: list, data: Any, event_time: float, detail=False) -> dict | str:
-        """
-        用于压缩context的需要LLM总结部分映射表
-        :param key_step:
-        :param data:
-        :return: hint_dict/#BYPASS/#UNDEFINE
-        """
-        def _parse_task_event(mode: Literal["CREATE", "FINISH", "SCHE_CREATE", "SCHE_FINISH"]):
-            if data["function"] in {"create_task", "create_schedule_task", "run_external_tool", "#缺失函数", "#参数错误"}:
-                return "#BYPASS"
-
-            call_name = data["function"]
-            params = data['input_params']
-            result = data['results'].get('result', None)
-            task_status = data["status"]
-            event = SummaryHint(
-                title="创建工具调用任务",
-                information={
-                    "task_id": data["id"],
-                    "task_name": data["name"],
-                    "tool_name": self._reverse_call_name(call_name)
-                },
-                event_time=event_time
-            )
-            if mode == "FINISH":
-                event.title = "工具执行完毕"
-
-            elif mode == "SCHE_CREATE":
-                event.title = "创建定时工具调用"
-                mode = "CREATE"
-
-            elif mode == "SCHE_FINISH":
-                event.title = "定时任务触发"
-                mode = "FINISH"
-
-            if call_name == "list_tasks_status":
-                if mode == "CREATE":
-                    event.information["introduction"] = f"获取任务列表"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"已获取任务列表:  \n内容:  {result}"
-
-                    else:
-                        event.information["introduction"] = f"已获取任务列表，内容省略。"
-
-            elif call_name == "get_task_data":
-                if mode == "CREATE":
-                    event.information["introduction"] = f"获取任务 [{params['task_id']}] 的详情"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"任务 [{params['task_id']}] 的详情:  \n{result}"
-
-                    else:
-                        if isinstance(result, dict):
-                            omit = {k: v for k, v in result.items() if
-                                    k in {"task_id", "task_name", "tool_name", "status", "last_fire_at", "next_run_at"}}
-
-                        else:
-                            omit = None
-
-                        event.information["introduction"] = f"任务 [{params['task_id']}] 的基本信息:  \n{omit}"
-
-            elif call_name == "list_external_tools":
-                if mode == "CREATE":
-                    event.information["introduction"] = f"获取外部工具列表"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"外部工具列表:  \n{result}"
-
-                    else:
-                        event.information["introduction"] = f"已获取外部工具列表，内容略"
-
-            elif call_name == "load_external_tool":
-                if mode == "CREATE":
-                    event.information["introduction"] = f"获取外部工具[{params['source_name']}.{params['tool_name']}]请求体"
-
-                elif mode == "FINISH":
-                    event.information["introduction"] = f"返回外部工具[{params['source_name']}.{params['tool_name']}]请求体"
-
-            elif call_name == "cancel_schedule_task":
-                if mode == "CREATE":
-                    event.information["introduction"] = f"取消定时任务 [{params['task_id']}]"
-
-                elif mode == "FINISH":
-                    event.information["introduction"] = f"已取消定时任务 [{params['task_id']}]"
-
-            elif call_name == "notepad":
-                if mode == "CREATE":
-                    if detail:
-                        event.information["introduction"] = f"创建一个记事本  \n内容: {params['note']}"
-
-                    else:
-                        event.information["introduction"] = f"创建一个记事本"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"记事本已触发，返回内容:  \n{params['note']}"
-
-                    else:
-                        event.information["introduction"] = f"记事本已触发，返回内容略"
-
-            elif call_name == self._get_call_name("install_skill", "skill_installer"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"从路径 <{params['path']}> 安装一个SKILL"
-
-                elif mode == "FINISH":
-                    if task_status != "DONE":
-                        event.information["introduction"] = f"路径 <{params['path']}> 安装SKILL失败"
-
-                    else:
-                        event.information["introduction"] = f"已安装路径 <{params['path']}> 的SKILL"
-
-            elif call_name == self._get_call_name("load_skill", "skill_installer"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"加载SKILL <{params['skill_name']}> 的大纲"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"SKILL <{params['skill_name']}> 的大纲:  \n{result}"
-
-                    else:
-                        event.information["introduction"] = f"返回SKILL <{params['skill_name']}> 的大纲，内容略"
-
-            elif call_name == self._get_call_name("list_skills", "skill_installer"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"列出已安装SKILL的列表"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"已安装SKILL的列表:  \n{result}"
-
-                    else:
-                        event.information["introduction"] = f"返回已安装SKILL的列表，内容略"
-
-            elif call_name == self._get_call_name("uninstall_skill", "skill_installer"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"卸载SKILL <{params['skill_name']}>"
-
-                elif mode == "FINISH":
-                    if task_status != "DONE":
-                        event.information["introduction"] = f"卸载SKILL <{params['skill_name']}> 失败"
-
-                    else:
-                        event.information["introduction"] = f"已成功卸载SKILL <{params['skill_name']}>"
-
-            elif call_name == self._get_call_name("get_skill_content", "skill_installer"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"读取SKILL <{params['skill_name']}> 的内容"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"SKILL <{params['skill_name']}> 的指定内容:  \n{result}"
-
-                    else:
-                        event.information["introduction"] = f"返回SKILL <{params['skill_name']}> 指定的内容，详情略"
-
-            elif call_name == self._get_call_name("get_content", "skill_installer"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"读取文件 <{params['file']}>"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"文件 <{params['file']}> 的内容:  \n{result}"
-
-                    else:
-                        event.information["introduction"] = f"返回文件 <{params['file']}> 的内容，详情略"
-
-            elif call_name == self._get_call_name("set_content", "skill_installer"):
-                if mode == "CREATE":
-                    if detail:
-                        event.information["introduction"] = (f"编辑文件 <{params['path']}>  \n"
-                                                             f"变更内容:  \nstart_line: {params.get('start_line', 0)}  \n"
-                                                             f"end_line: {params.get('end_line', 0)}  \n{params['content']}")
-
-                    else:
-                        event.information["introduction"] = f"编辑文件 <{params['path']}>"
-
-                elif mode == "FINISH":
-                    if task_status == "DONE":
-                        if detail:
-                            event.information["introduction"] = f"成功写入文件 <{params['path']}> ，写入内容:  \n{params['content']}"
-
-                        else:
-                            event.information["introduction"] = f"成功写入文件 <{params['path']}> ，内容略"
-
-                    else:
-                        event.information["introduction"] = f"写入文件 <{params['path']}> 失败"
-
-            elif call_name == self._get_call_name("remove_path", "skill_installer"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"删除文件 <{params['path']}>"
-
-                elif mode == "FINISH":
-                    if task_status != "DONE":
-                        event.information["introduction"] = f"删除文件 <{params['path']}> 失败"
-
-                    else:
-                        event.information["introduction"] = f"已删除文件 <{params['path']}>"
-
-            elif call_name == self._get_call_name("list_dir", "skill_installer"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"获取文件目录 <{params['dir_path']}>"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"<{params['dir_path']}> 的目录结构:  \n{result}"
-
-                    else:
-                        event.information["introduction"] = f"返回 <{params['dir_path']}> 的目录结构，详情略"
-
-            elif call_name == self._get_call_name("load_tools_from_python_file", "skill_installer"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"加载SKILL <{params['skill_name']}> 的附属工具"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"SKILL <{params['skill_name']}> 的附属工具:  \n{result}"
-
-                    else:
-                        event.information["introduction"] = f"返回SKILL <{params['skill_name']}> 的附属工具，详情略"
-
-            elif call_name == self._get_call_name("execute_script", "skill_installer"):
-                if mode == "CREATE":
-                    if detail:
-                        event.information["introduction"] = (f"执行SKILL <{params['skill_name']}> 的脚本  \n"
-                                                             f"脚本路径: <{params['script_path']}>  \n"
-                                                             f"输入参数: <{params.get('arguments', None)}>")
-
-                    else:
-                        event.information["introduction"] = f"执行SKILL <{params['skill_name']}> 的脚本"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"脚本执行结果:  \n{result}"
-
-                    else:
-                        event.information["introduction"] = f"已执行SKILL <{params['skill_name']}> 的脚本，结果略"
-
-            elif call_name == self._get_call_name("is_skill", "skill_installer"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"判断路径 <{params['skill_path']}> 是否SKILL"
-
-                elif mode == "FINISH":
-                    if result:
-                        event.information["introduction"] = f"路径 <{params['skill_path']}> 是SKILL"
-
-                    else:
-                        event.information["introduction"] = f"路径 <{params['skill_path']}> 不是SKILL"
-
-            elif call_name == self._get_call_name("search", "websearch"):
-                if mode == "CREATE":
-                    event.information[
-                        "introduction"] = f"调用websearch查询 <{params['query']}>; 使用 <{params['cache_key']}> 作为缓存索引>"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = (f"websearch查询 <{params['query']}> 的结果:  \n"
-                                                             f"缓存索引: <{params['cache_key']}>  \n"
-                                                             f"结果: {result}")
-
-                    else:
-                        event.information["introduction"] = (f"返回websearch查询 <{params['query']}> 的结果; "
-                                                             f"缓存索引: <{params['cache_key']}> ; 详情略")
-
-            elif call_name == self._get_call_name("extract", "websearch"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"调用爬虫爬取 <{params['urls']}>"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"爬虫爬取 <{params['urls']}> 的结果:  \n{result}"
-
-                    else:
-                        event.information["introduction"] = f"返回爬虫爬取 <{params['urls']}> 的结果，详情略"
-
-            elif call_name == self._get_call_name("url_map", "websearch"):
-                if mode == "CREATE":
-                    event.information["introduction"] = f"获取链接 <{params['url']}> 的相关链接"
-
-                elif mode == "FINISH":
-                    if detail:
-                        event.information["introduction"] = f"链接 <{params['url']}> 的相关链接:  \n{result}"
-
-                    else:
-                        event.information["introduction"] = f"返回链接 <{params['url']}> 的相关链接，详情略"
-
-            else:
-                return "#UNDEFINE"
-
-            return event
-
-        def _parse_prompts(mode: Literal["USER_ASK", "SYSTEM_ASK", "RESPONSE"]):
-            resort = []
-            prompts: list[dict] = data["prompts"]
-            if not prompts:
-                return "#BYPASS"
-
-            for prompt in prompts:
-                prompt_data: dict = copy.deepcopy(prompt["data"])
-                prompt_type = prompt["type"]
-                if prompt_type == "TEXT":
-                    if not detail:
-                        prompt_data.pop("reasoning_content", None)
-
-                    resort.append({"type": "文本信息", "content": prompt_data})
-
-                elif prompt_type == "IMAGE":
-                    resort.append({"type": "图片信息", "content": prompt_data})
-
-            for prompt in prompts:
-                prompt_data: dict = copy.deepcopy(prompt["data"])
-                prompt_type = prompt["type"]
-                if prompt_type == "TOOLCALL":
-                    resort.append(
-                        {"type": "TOOL_CALL", "content": {k: v for k, v in prompt_data.items() if k != "arguments"}})
-
-                elif prompt_type == "TOOL_RESP":
-                    resort.append(
-                        {"type": "TOOL_RESPONSE", "content": {k: v for k, v in prompt_data.items() if k != "response"}})
-
-            event = SummaryHint(
-                title="用户发起对话请求",
-                information=resort,
-                event_time=event_time
-            )
-
-            if mode == "SYSTEM_ASK":
-                event.title = "系统发起对话请求(callback)"
-
-            if mode == "RESPONSE":
-                event.title = "LLM返回对话响应"
-
-            return event
-
-        def _parse_summary():
-            event = SummaryHint(
-                title="Context压缩结果",
-                information=data,
-                event_time=event_time
-            )
-            return event
-
-        mapping_rules = {
-            HT.TASK_CREATE: lambda : _parse_task_event("CREATE"),
-            HT.TASK_DONE: lambda : _parse_task_event("FINISH"),
-            HT.SCHE_CREATE: lambda : _parse_task_event("SCHE_CREATE"),
-            HT.SCHE_FIRE: lambda : _parse_task_event("SCHE_FINISH"),
-            HT.USER_ASK: lambda : _parse_prompts("USER_ASK"),
-            HT.LLM_ASK: lambda : _parse_prompts("SYSTEM_ASK"),
-            HT.LLM_RESP: lambda : _parse_prompts("RESPONSE"),
-            HT.COMP_CONTEXT: _parse_summary,
+    def _get_compress_context_pinned(
+            self,
+            source: Context,
+            history: Sequence[AgentHistory],
+            limit: int,
+            *,
+            tool_names: Mapping[str, str],
+    ) -> tuple[Context, Prompts]:
+        policy = self.pin_policy or PinPolicy(optional_token_budget=min(2048, limit // 4))
+        policy = replace(policy, keep_skills=policy.keep_skills | {"goal", "acm"})
+        return compose_pin(
+            source,
+            history=history,
+            policy=policy,
+            read_skill=self._skills.get_skill_content,
+            read_tool_schema=self.load_external_tool,
+            tool_names=tool_names,
+        )
+
+    async def _prepare_context_compression(
+            self,
+            history: tuple[AgentHistory, ...],
+            new_prompt: Prompts | None = None,
+            detach_notice: str = "",
+            call_ids: Mapping[str, str] | None = None,
+    ) -> tuple[Context, Prompts]:
+        tool_names = {
+            call_name: f"{source_name}/{tool_name}"
+            for tool_name, sources in self._functions_source_mapping.items()
+            for source_name, call_name in sources.items()
         }
+        source = await self.control.get_context()
+        return await compress_agent_context(
+            source,
+            history,
+            self._goals,
+            self.control.config,
+            new_prompt=new_prompt,
+            detach_notice=detach_notice,
+            call_ids=call_ids,
+            build_pin=partial(self._get_compress_context_pinned, tool_names=tool_names),
+            acm=self._acm.snapshot() if self._acm is not None else "",
+            tool_names=tool_names,
+            timeout=SETTING_CFG.Agent.AgentCompressContextTimeout,
+            attempts=self.control_retry_limit,
+        )
+
+    async def compress_context(self, new_prompt: Prompts | None = None) -> Prompts:
+        """准备并提交新窗口，返回待重试的首批输入。"""
+        history = tuple(self._history.history)
+        reason = "BaseAgent 自动压缩 Context"
+        call_ids = self._last_call_ids.copy()
+        notice = self._detach_tool_calls_for_context_reset(reason, preview=True)
+        new_context, first_prompt = await self._prepare_context_compression(
+            history, new_prompt, notice, call_ids,
+        )
 
-        next_step = mapping_rules
-        for key in key_step:
-            if key in next_step:
-                next_step = mapping_rules[key]
-                if callable(next_step):
-                    hint = next_step()
-                    if isinstance(hint, SummaryHint):
-                        return hint.to_dict()
-
-                    return hint
-
-                elif not isinstance(next_step, dict):
-                    return "#UNDEFINE"
-
-        return "#UNDEFINE"
-
-    @staticmethod
-    def _decode_compress_context(prompt: Prompts) -> str:
-        if not prompt:
-            return ""
-
-        summary = prompt.prompts[0]
-        if not isinstance(summary, TextPrompt):
-            return ""
-
-        try:
-            parsed: dict = json.loads(summary.text)
-
-        except json.JSONDecodeError:
-            return ""
-
-        else:
-            output = ""
-            if "dialog_history" not in parsed:
-                return ""
-
-            if "context_summary" not in parsed:
-                return ""
-
-            dialog_history: list[dict] = parsed["dialog_history"]
-            context_summary: str = parsed["context_summary"]
-            running_task = parsed.get("running_task", "")
-            context_tasks = parsed.get("context_tasks", {})
-
-            if dialog_history:
-                output += "# 对话简要\n\n"
-
-            i = 1
-            for dialog in dialog_history:
-                theme = dialog.get("theme", "")
-                if not theme:
-                    continue
-
-                result = dialog.get("result", "")
-                summary = dialog.get("summary", "")
-                tasks = dialog.get("tasks", {})
-
-                output += f"## 对话{i}\n\n"
-                output += f"主题: {theme if theme else '无主题'}  \n"
-                output += f"结论: {result if result else '无结论'}  \n"
-                output += f"总结: {summary if summary else '无总结'}  \n"
-                if tasks:
-                    output += "关键任务:  \n"
-                    for k, v in tasks.items():
-                        output += f"- `{k}` : {v}\n"
-
-                output += "\n---\n\n"
-                i += 1
-
-            output += "# Context全文总结\n\n"
-            output += context_summary if context_summary else "无全文总结"
-            output += "\n\n"
-
-            output += "# 当前进行中任务，需要关注的信息\n\n"
-            output += running_task if running_task else "无进行中任务"
-            output += "\n\n"
-
-            if context_tasks:
-                output += "# 需要关注的任务:  \n"
-                for k, v in context_tasks.items():
-                    output += f"- `{k}` : {v}\n"
-
-                output += '\n'
-
-            return output
-
-    def _get_compress_context_pinned(self) -> str:
-        output = "# 外部工具列表\n\n"
-        tool_list = json.dumps(self.list_external_tools(), ensure_ascii=False, indent=2)
-        output += f"```json\n{tool_list}\n```\n\n"
-
-        def _merge_title_tree(_origin: dict, _new: dict):
-            # 全局获取
-            if not isinstance(_origin, dict) or not isinstance(_new, dict):
-                return
-
-            if not _origin:
-                return
-
-            if not _new:
-                _origin.clear()
-                return
-
-            for k, v in _new.items():
-                if not isinstance(v, dict):
-                    continue
-
-                if k not in _origin:
-                    _origin[k] = copy.deepcopy(v)
-                    continue
-
-                if not isinstance(_origin[k], dict):
-                    _origin[k] = copy.deepcopy(v)
-                    continue
-
-                if not _origin[k]:
-                    continue
-
-                if not v:
-                    _origin[k] = {}
-                    continue
-
-                _merge_title_tree(_origin[k], v)
-
-        def _filter_title_tree(_content_tree: dict, _title_tree: dict | None) -> dict | None:
-            if not isinstance(_content_tree, dict) or not isinstance(_title_tree, dict):
-                return None
-
-            if not _title_tree:
-                return {}
-
-            output = {}
-            for k, v in _title_tree.items():
-                if k not in _content_tree:
-                    continue
-
-                if not isinstance(v, dict):
-                    continue
-
-                if not v:
-                    output[k] = {}
-                    continue
-
-                filtered = _filter_title_tree(_content_tree[k], v)
-                if filtered is not None:
-                    output[k] = filtered
-
-            return output if output else None
-
-        loaded_skill_content = {}
-        loaded_external_tool: dict[str, dict] = {}
-        for tc in self.control.context:
-            if not isinstance(tc, ToolCall):
-                continue
-
-            if tc.function_name == "load_external_tool":
-                sn = tc.arguments.get("source_name")
-                tn = tc.arguments.get("tool_name")
-                helper = self.load_external_tool(sn, tn)
-                if isinstance(helper, str):
-                    continue
-
-                loaded_external_tool.setdefault(sn, {})[tn] = helper
-                continue
-
-            if tc.function_name != "run_external_tool":
-                continue
-
-            if tc.arguments.get("source_name", "") != "skill_installer":
-                continue
-
-            if tc.arguments.get("tool_name", "") != "get_skill_content":
-                continue
-
-            args = tc.arguments.get("arguments", None)
-            if not isinstance(args, dict):
-                continue
-
-            skill_name = args.get("skill_name", "")
-            title_tree = args.get("title_tree", None)
-            if not skill_name:
-                continue
-
-            if skill_name not in self._skills.skills:
-                continue
-
-            skill = self._skills.skills[skill_name]
-            title_tree = _filter_title_tree(skill.md_content, title_tree)
-            if title_tree is None:
-                continue
-
-            if skill_name not in loaded_skill_content:
-                loaded_skill_content[skill_name] = title_tree
-
-            else:
-                _merge_title_tree(loaded_skill_content[skill_name], title_tree)
-
-        if loaded_external_tool:
-            remapping = {k: list(v.values()) for k, v in loaded_external_tool.items()}
-            output += "# 已加载外部工具\n\n"
-            output += f"```json\n{json.dumps(remapping, ensure_ascii=False, indent=2)}\n```\n\n"
-
-        if loaded_skill_content:
-            output += "# 已加载SKILL内容\n\n"
-            for key, value in loaded_skill_content.items():
-                output += f"## {key}\n\n"
-                output += f"```markdown\n{self._skills.get_skill_content(key, value)}\n```\n\n---\n\n"
-
-        return output
-
-    async def compress_context(self, new_prompt: Prompts = None) -> Prompts:
-        pinned = self._get_compress_context_pinned()
-        suffix = self._detach_tool_calls_for_context_reset("BaseAgent 自动压缩 Context")
-        suffix_image = []
-        if new_prompt is not None:
-            lost_tool_resp: list[ToolResponse] = []
-            lost_ask = ""
-            for prompt in new_prompt:
-                if isinstance(prompt, ToolResponse):
-                    lost_tool_resp.append(prompt)
-
-                elif isinstance(prompt, TextPrompt):
-                    lost_ask = prompt.text
-
-                elif isinstance(prompt, ImagePrompt):
-                    suffix_image.append(prompt)
-
-            if lost_tool_resp:
-                suffix += "# 丢失的TOOL RESPONSE\n\n"
-                for tr in lost_tool_resp:
-                    suffix += f"```\n{tr.to_dict()}\n```\n\n---\n\n"
-
-            if lost_ask:
-                suffix += f"# 丢失的对话请求\n\n{lost_ask}\n\n---\n\n"
-
-        window: list[AgentHistory] = []
-        for his in reversed(self._history.history):
-            window.append(his)
-            if his.event_type is HT.COMP_CONTEXT:
-                break
-
-        summary_input = []
-        get_last = False
-        for his in window:
-            if not get_last:
-                hint = self._summary_mapping([his.event_type], his.event_data, float(his.event_time), True)
-                if isinstance(hint, str):
-                    continue
-
-                else:
-                    summary_input.append(hint)
-
-            else:
-                hint = self._summary_mapping([his.event_type], his.event_data, float(his.event_time))
-                if isinstance(hint, str):
-                    continue
-
-                else:
-                    summary_input.append(hint)
-
-            if not get_last and his.event_type is HT.USER_ASK:
-                get_last = True
-
-        summary_input.reverse()
-        summary_chat = self.control.copy()
-        model_params = summary_chat.model.get("parameter", {})
-        model_params.setdefault("response_format", {}).update({'type': 'json_object'})
-        summary_chat.update_config(model_params=model_params, keep_alive=False)
-        summary_system_prompt = self.get_last_version_prompt("base_summary_context_system")
-        if summary_system_prompt is None:
-            summary_system_prompt = self.register_prompt(
-                "base_summary_context_system",
-                PROMPTS_DIR / "base_summary_context_system",
-                description="基本Context压缩系统提示词",
-                role="system"
-            )
-
-        summary_chat.add_context(SystemPrompt(await summary_system_prompt.get_prompt()))
-        retry = 0
-        parsed_resp = ""
-        input_prompt = TextPrompt("user", json.dumps(summary_input, ensure_ascii=False, indent=2))
-        while retry < self.control_retry_limit:
-            try:
-                response = await summary_chat.ask(input_prompt, timeout=SETTING_CFG.Agent.AgentCompressContextTimeout)  # 默认900
-                if response is None:
-                    if not self._can_retry_communication(summary_chat):
-                        break
-                    continue
-
-            except Exception as E:
-                self._logger.error(f"{self._log_prefix()} 自动压缩上下文错误: {E}")
-                self._logger.debug(traceback.format_exc())
-
-            else:
-                parsed_resp = self._decode_compress_context(response)
-                if not parsed_resp:
-                    continue
-
-                break
-
-            finally:
-                retry += 1
-
-        await summary_chat.close()
-        self._history.compress_context(data=parsed_resp if parsed_resp else "无压缩信息")
-
-        # fallback
-        # 直接开启新上下文，只保留顶置信息
         await self._save_checkpoint_async()
-        compress_tips = (f"> Context已自动压缩，以上为压缩系统自动创建的内容  \n\n"
-                         f"# 压缩后重新初始化流程\n\n"
-                         f"1. 调用 `load_external_tool` 加载缺失的所需外部工具\n"
-                         f"2. 调用 `load_skill` 检查 SKILL 是否缺失所需内容\n"
-                         f"3. 调用 `get_skill_content` 加载/更新所需的 SKILL 内容\n"
-                         f"4. 继续未完成的任务\n\n\n")
-        first_prompt = Prompts([TextPrompt(
-            role="user",
-            text=pinned + parsed_resp + suffix + compress_tips
-        )] + suffix_image)
-        new_context = self._context.new()
-        self.control.replace_context(new_context)
+        self._detach_tool_calls_for_context_reset(reason)
+        self.control.replace_context(self._context.new(new_context))
+        self._history.compress_context(data={
+            "session_id": new_context.session_id,
+            "through_event_id": history[-1].id if history else None,
+        })
         await self.save_agent_async(save_context_history=True)
         return first_prompt
 
-    # 测试自动压缩
-    async def compress_test(self):
-        pinned = self._get_compress_context_pinned()
-        window: list[AgentHistory] = []
-        for his in reversed(self._history.history):
-            window.append(his)
-            if his.event_type is HT.COMP_CONTEXT:
-                break
-
-        summary_input = []
-        get_last = False
-        for his in window:
-            if not get_last:
-                hint = self._summary_mapping([his.event_type], his.event_data, float(his.event_time), True)
-                if isinstance(hint, str):
-                    continue
-
-                else:
-                    summary_input.append(hint)
-
-            else:
-                hint = self._summary_mapping([his.event_type], his.event_data, float(his.event_time))
-                if isinstance(hint, str):
-                    continue
-
-                else:
-                    summary_input.append(hint)
-
-            if not get_last and his.event_type is HT.USER_ASK:
-                get_last = True
-
-        summary_input.reverse()
-        debug(summary_input)
-        summary_chat = self.control.copy()
-        model_params = summary_chat.model.get("parameter", {})
-        model_params.setdefault("response_format", {}).update({'type': 'json_object'})
-        summary_chat.update_config(model_params=model_params, keep_alive=False)
-        summary_system_prompt = self.get_last_version_prompt("base_summary_context_system")
-        if summary_system_prompt is None:
-            summary_system_prompt = self.register_prompt(
-                "base_summary_context_system",
-                PROMPTS_DIR / "base_summary_context_system",
-                description="基本Context压缩系统提示词",
-                role="system"
-            )
-
-        summary_chat.add_context(SystemPrompt(await summary_system_prompt.get_prompt()))
-        retry = 0
-        parsed_resp = ""
-        input_prompt = TextPrompt("user", json.dumps(summary_input, ensure_ascii=False, indent=2))
-        while retry < self.control_retry_limit:
-            try:
-                response = await summary_chat.ask(input_prompt,
-                                                  timeout=SETTING_CFG.Agent.AgentCompressContextTimeout)  # 默认900
-                if response is None:
-                    if not self._can_retry_communication(summary_chat):
-                        break
-                    continue
-
-            except Exception as E:
-                self._logger.error(f"{self._log_prefix()} 自动压缩上下文错误: {E}")
-                self._logger.debug(traceback.format_exc())
-
-            else:
-                parsed_resp = self._decode_compress_context(response)
-                if not parsed_resp:
-                    continue
-
-                break
-
-            finally:
-                retry += 1
-
-        await summary_chat.close()
-        debug(pinned + parsed_resp + "> Context已自动压缩，以上为压缩系统自动创建的内容")
+    async def compress_test(self) -> tuple[Context, Prompts]:
+        """查看压缩产物，不切换当前窗口。"""
+        context, first_prompt = await self._prepare_context_compression(tuple(self._history.history))
+        debug(context, first_prompt)
+        return context, first_prompt
 
     @staticmethod
     def _check_trigger(spec: str, a: int, b: int) -> str:
@@ -2561,6 +1937,7 @@ class BaseAgent:
     # 内置TOOLS
     # =========================================================
 
+    # 不再提供给 Agent
     async def create_task(
             self,
             tool_name: str,
@@ -2755,7 +2132,7 @@ class BaseAgent:
         self._scheduler.remove_job(task_id)
         return f"定时任务[{task_id}]已取消"
 
-    def list_tasks_status(self, list_all: bool = False, tail: int = 10) -> dict:
+    def list_tasks(self, list_all: bool = False, tail: int = 10) -> dict:
         """
         查询当前的定时、运行中和已完成任务。
         :param list_all: 为 True 时从所有已完成任务中取，否则仅从尚未通过此工具返回的已完成任务中取。
@@ -2783,7 +2160,7 @@ class BaseAgent:
 
         return result
 
-    async def get_task_data(self, task_id: str, wait: bool = False) -> dict:
+    async def get_task_info(self, task_id: str, wait: bool = False) -> dict:
         """
         获取指定ID的任务结果。
         :param task_id: 任务id。
@@ -2869,16 +2246,20 @@ class BaseAgent:
             self,
             object_id: str,
             method_name: str,
-            arguments: dict
+            arguments: dict,
+            goal_id: str | None = None,
     ) -> _ObjectExecuteResult | str:
         """
         执行已托管对象的公开方法，返回的合法对象会转换为 object_id 字符串.
         :param object_id: 已托管对象的 ID.
         :param method_name: 对象方法名，可先查询对应方法的 schema.
         :param arguments: 按方法 schema 传入的参数字典，不需要 self 或 cls.
+        :param goal_id: 可选，指定本次调用所属的 Goal。省略时使用对象的默认 Goal。
+            默认 Goal 已结束或丢失时，方法按无 Goal 执行。显式指定的 Goal 只影响本次调用。
         :return: 工具配置 wait=True 时返回完整结果字典，否则返回子任务创建提示；结果由任务系统反馈.
         """
         manager = self._skills.OBJECT_TOOL
+        explicit_goal = goal_id is not None
         lookup_tasks = self._get_task_lookup(True)
         self_id = self.get_self_id()
         if not self_id or self_id not in lookup_tasks:
@@ -2954,6 +2335,9 @@ class BaseAgent:
             if obj is None:
                 raise ObjectToolProxyNotFoundError(object_id)
 
+            if not explicit_goal:
+                goal_id = proxy.default_goal_id
+
             obj_class = type(obj)
             response["object_class_name"] = obj_class.__name__
             task_name = f"object:{proxy.source_skill_name}.{obj_class.__qualname__}.{method_name}"
@@ -3028,9 +2412,12 @@ class BaseAgent:
             callback=CallbackMode(setting["callback"]),
             is_wait=setting["wait"],
         )
-        await self.task_runner.adjust_worker()
-        await self._task_queue.add(sub_task)
-        self._history.task_create(sub_task.to_dict(), sub_task.id)
+        await self._enqueue_task(
+            sub_task,
+            goal_id=goal_id,
+            persist_pending=False,
+            allow_unbound=not explicit_goal,
+        )
 
         # 与 run_external_tool 一样，将原 tool call 的结果关联到实际执行的子任务。
         call_id = parent_task.call_id
@@ -3136,7 +2523,7 @@ class BaseAgent:
         else:
             return f"已创建外部工具任务[{sub_task.id}]"
 
-    def notepad(self, note: str, callback: Literal["ALWAYS", "EXCEPTION", "NEVER"] = "ALWAYS") -> str:
+    def memorandum(self, note: str, callback: Literal["ALWAYS", "EXCEPTION", "NEVER"] = "ALWAYS") -> str:
         """
         搭配定时任务使用，输入一个字符串，返回该字符串，用作记事本。
         :param note: 字符串，用LLM能理解的方式记录。

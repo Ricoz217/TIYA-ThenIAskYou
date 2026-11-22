@@ -52,7 +52,7 @@ def test_compress_pinned_ignores_string_leaf_title_tree() -> None:
         )
     ])
 
-    pinned = agent._get_compress_context_pinned()
+    pinned = agent._get_legacy_compress_context_pinned()
 
     assert "已加载SKILL内容" not in pinned
     assert skill_manager.requested == []
@@ -86,7 +86,7 @@ def test_compress_pinned_merges_only_valid_title_trees() -> None:
         ),
     ])
 
-    pinned = agent._get_compress_context_pinned()
+    pinned = agent._get_legacy_compress_context_pinned()
 
     assert "已加载SKILL内容" in pinned
     assert "Usage" in pinned

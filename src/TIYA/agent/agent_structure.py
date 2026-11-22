@@ -13,7 +13,7 @@ import contextvars
 from datetime import datetime
 from collections import deque
 from dataclasses import dataclass, field, asdict
-from typing import Callable, Awaitable, Any, TYPE_CHECKING
+from typing import Callable, Awaitable, Any, Literal, TYPE_CHECKING
 from enum import Enum
 from TIYA.LLM_connect import Context
 from TIYA.time_id import next_time_id
@@ -187,6 +187,7 @@ class AgentTask:
     callback: CallbackMode = CallbackMode.NEVER
     is_wait: bool = False
     id: str = field(default_factory=lambda : str(next_time_id()))
+    goal_id: str | None = field(default=None, kw_only=True)
 
     def set_running(self):
         self.status = TaskStatus.RUNNING
@@ -240,7 +241,8 @@ class AgentTask:
             self.timeout,
             asyncio.Event(),
             self.callback,
-            self.is_wait
+            self.is_wait,
+            goal_id=self.goal_id,
         )
         if self.event.is_set():
             new_task.event.set()
@@ -270,6 +272,9 @@ class AgentTask:
             "wait": self.is_wait,
             "id": self.id
         }
+        if self.goal_id is not None:
+            dump_content["goal_id"] = self.goal_id
+
         return dump_content
 
     def to_llm(self) -> dict:
@@ -306,7 +311,8 @@ class AgentTask:
             timeout=data.get("timeout", 0),
             callback=CallbackMode(data.get("callback", "NEVER")),
             is_wait=data.get("wait", False),
-            id=data.get("id", str(next_time_id()))
+            id=data.get("id", str(next_time_id())),
+            goal_id=data.get("goal_id"),
         )
         if data.get("event", False):
             new_task.event.set()
@@ -388,7 +394,8 @@ class AgentScheTask(AgentTask):
             last_fire_at=data.get("last_fire_at", 0),
             next_run_at=data.get("next_run_at", ""),
             trigger_spec=Trigger.from_dict(data.get("trigger_spec", {})),
-            paused=data.get("paused", False)
+            paused=data.get("paused", False),
+            goal_id=data.get("goal_id"),
         )
         if data.get("event", False):
             new_task.event.set()
@@ -422,7 +429,8 @@ class AgentScheTask(AgentTask):
             last_fire_at=self.last_fire_at,
             next_run_at=self.next_run_at,
             trigger_spec = self.trigger_spec.copy(),
-            paused = self.paused
+            paused = self.paused,
+            goal_id=self.goal_id,
         )
         if self.event.is_set():
             new_task.event.set()
@@ -788,10 +796,12 @@ class AgentContext:
         self.current_window = Context()
         self.window_history: dict[str, Context] = {}
 
-    def new(self) -> Context:
-        new_context = Context()
-        new_context.append(self.current_window.system)
-        new_context.append(self.current_window.tools)
+    def new(self, new_context: Context | None = None) -> Context:
+        if new_context is None:
+            new_context = Context()
+            new_context.append(self.current_window.system)
+            new_context.append(self.current_window.tools)
+
         self.window_history[str(time.time())] = self.current_window
         if len(self.window_history) > self.max_history:
             self.window_history.pop(next(iter(self.window_history)))
@@ -824,8 +834,12 @@ class HistoryType(Enum):
     USER_ASK = "USER_ASK"
     LLM_ASK = "LLM_ASK"
     LLM_RESP = "LLM_RESP"
+    GOAL = "GOAL"
     COMP_CONTEXT = "COMP_CONTEXT"
     RELOAD_CONTEXT = "RELOAD_CONTEXT"
+
+
+GoalHistoryAction = Literal["CREATE", "STEP_START", "CLOSE"]
 
 
 @dataclass(slots=True)
@@ -876,7 +890,7 @@ class AgentHistoryManager:
     """负责整个Agent历史，事件制。支持回滚、快照"""
     def __init__(self, max_history: int | None = None):
         if max_history is None:
-            max_history = SETTING_CFG.Agent.MaxAgentHistory
+            max_history = SETTING_CFG.Agent.MaxAgentHistory  # 默认5000
 
         self.history: deque[AgentHistory] = deque(maxlen=max_history)
 
@@ -907,6 +921,16 @@ class AgentHistoryManager:
     def llm_response(self, data: Any, eid: str = ""):
         new_event = AgentHistory(HistoryType.LLM_RESP, data, eid)
         self.history.append(new_event)
+
+    def goal_event(
+            self,
+            action: GoalHistoryAction,
+            goal_id: str,
+            step_id: str | None = None,
+    ) -> None:
+        """记录已提交的 Goal 操作，event_id 为 Goal ID。"""
+        data = {"action": action, "step_id": step_id}
+        self.history.append(AgentHistory(HistoryType.GOAL, data, goal_id))
 
     def compress_context(self, data: Any, eid: str = ""):
         new_event = AgentHistory(HistoryType.COMP_CONTEXT, data, eid)

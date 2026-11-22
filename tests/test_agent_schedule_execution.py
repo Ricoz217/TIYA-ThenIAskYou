@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import TIYA.agent.agent_structure as agent_structure_module
 from TIYA.agent.agent import BaseAgent
+from TIYA.agent.agent_runtime import task_goal_id
 from TIYA.agent.agent_structure import (
     AgentScheTask,
     AgentScheTaskManage,
@@ -78,6 +79,22 @@ class TestAgentScheduleExecution(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task.results, {"result": "new result"})
         self.assertEqual(task.exceptions, [])
         self.assertEqual(callbacks, [task])
+
+    async def test_scheduled_task_uses_its_own_goal_context(self):
+        async def read_goal():
+            return task_goal_id.get()
+
+        task = AgentScheTask(function={"read_goal": read_goal}, trigger_spec=Trigger(minute="0"))
+        agent, _, _ = self._new_agent(task)
+        token = task_goal_id.set("unrelated-goal")
+        try:
+            await BaseAgent.run_schedule_task(agent, task.id)
+            self.assertIsNone(task.results["result"])
+            self.assertEqual(task_goal_id.get(), "unrelated-goal")
+
+        finally:
+            task_goal_id.reset(token)
+
 
     async def test_retry_exhaustion_logs_and_keeps_failure_status(self):
         call_count = 0

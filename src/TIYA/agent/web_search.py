@@ -1,4 +1,8 @@
 from __future__ import annotations
+"""
+旧版 WebSearch 服务，不再使用
+"""
+__version__ = "0.2.0"
 
 import time
 import traceback

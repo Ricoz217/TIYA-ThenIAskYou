@@ -48,6 +48,7 @@ MEMORY_DIR = DATA_DIR / "memory"
 CHARACTER_DIR = DATA_DIR / "character"
 CONFIG_PATH = CONFIG_DIR / "config.yaml"
 BASE_SKILL_DIR = (SRC_DIR / "agent_tools").resolve()
+EXTERNAL_SKILL_DIR = (DATA_DIR / "skill").resolve()
 PIXIV_CHUNKS_DIR = DATA_DIR / "pixiv" / "chunks"
 FILE_CACHE_DIR = DATA_DIR / "file_cache"
 

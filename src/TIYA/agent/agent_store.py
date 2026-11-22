@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TypedDict
 from uuid import uuid4
 
-from TIYA.agent.agent_goal import (
+from TIYA.agent_tools.goal.tools.agent_goal import (
     CLOSED_GOAL_STATUSES,
     Goal,
     GoalNotFoundError,
@@ -347,14 +347,14 @@ class AgentStore:
         params = (GoalStatus.ACTIVE, GoalStatus.WAITING, limit) if active_only else (limit,)
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT id, target, status, json_extract(steps, '$[#-1].working_on') "
+                "SELECT id, target, status, json_extract(steps, '$[#-1].working_on'), result "
                 f"FROM goals {where}ORDER BY sequence DESC LIMIT ?",
                 params,
             ).fetchall()
 
         return [
-            GoalSummary(id=goal_id, target=target, status=GoalStatus(status), working_on=working_on)
-            for goal_id, target, status, working_on in reversed(rows)
+            GoalSummary(goal_id, target, GoalStatus(status), working_on, result)
+            for goal_id, target, status, working_on, result in reversed(rows)
         ]
 
     def get_goal(self, goal_id: str) -> Goal:
@@ -398,8 +398,15 @@ class AgentStore:
             )
             return goal
 
-    def bind_goal_task(self, goal_id: str, task_id: str, task: dict) -> None:
-        """在同一事务中写入任务及其派发时的步骤归属。"""
+    def bind_goal_task(
+            self,
+            goal_id: str,
+            task_id: str,
+            task: dict | None,
+            *,
+            allow_unbound: bool = False,
+    ) -> bool:
+        """写入当前步骤归属。可恢复的任务同时写入待执行表，运行时任务只保存归属。"""
         with self._connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             goal = connection.execute(
@@ -410,23 +417,32 @@ class AgentStore:
                 (goal_id,),
             ).fetchone()
             if goal is None:
+                if allow_unbound:
+                    return False
+
                 raise GoalNotFoundError(f"Goal [{goal_id}] 不存在")
 
             status, step_id = goal
             if GoalStatus(status) in CLOSED_GOAL_STATUSES:
+                if allow_unbound:
+                    return False
+
                 raise ValueError(f"Goal [{goal_id}] 已结束，请先重开")
 
             connection.execute(
                 "INSERT INTO goal_tasks (task_id, goal_id, step_id) VALUES (?, ?, ?)",
                 (task_id, goal_id, step_id),
             )
-            connection.execute(
-                """INSERT INTO agent_tasks (queue, id, position, payload)
-                VALUES ('pending', ?, (
-                    SELECT coalesce(max(position) + 1, 0) FROM agent_tasks WHERE queue='pending'
-                ), ?)""",
-                (task_id, _encode(task)),
-            )
+            if task is not None:
+                connection.execute(
+                    """INSERT INTO agent_tasks (queue, id, position, payload)
+                    VALUES ('pending', ?, (
+                        SELECT coalesce(max(position) + 1, 0) FROM agent_tasks WHERE queue='pending'
+                    ), ?)""",
+                    (task_id, _encode(task)),
+                )
+
+            return True
 
     def save_checkpoint(self, snapshot: AgentSnapshot, created_at: float) -> str:
         """保存可独立读取的检查点。created_at 是 Unix 秒数。"""

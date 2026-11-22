@@ -15,8 +15,10 @@ import TIYA.agent.agent as agent_module
 import TIYA.agent.agent_object_tool as object_module
 import TIYA.agent.agent_runtime as runtime_module
 from TIYA.agent.agent import BaseAgent
+from TIYA.agent_tools.goal.tools.agent_goal import AgentGoalManager
 from TIYA.agent.agent_object_tool import AgentObjectToolManager, ObjectToolError
 from TIYA.agent.agent_skill import SKILL, ObjectToolsMethods, SkillManager
+from TIYA.agent.agent_store import AgentStore
 from TIYA.agent.agent_structure import AgentTask, AgentTaskQueue, CallbackMode, TaskStatus
 from TIYA.LLM_connect import Prompts, ToolCall, build_tool_payloads
 
@@ -36,6 +38,20 @@ class Page:
     def sync_title(self) -> str:
         self.calls += 1
         return "sync example"
+
+
+class GoalObject:
+    async def make_child(self) -> GoalObject:
+        return GoalObject()
+
+    def make_child_sync(self) -> GoalObject:
+        return GoalObject()
+
+    def return_self(self) -> GoalObject:
+        return self
+
+    def label(self) -> str:
+        return "example"
 
 
 @pytest.fixture
@@ -75,13 +91,14 @@ def object_agent(monkeypatch):
     return agent, manager, directory, page, object_id
 
 
-async def submit_from_parent(agent, object_id, method_name="title", arguments=None):
+async def submit_from_parent(agent, object_id, method_name="title", arguments=None, *, goal_id=None):
     parent = AgentTask(function={"object_method_executor": agent.object_method_executor}, call_id="call-1")
     agent._task_queue.tasks[parent.id] = parent
     agent._last_call_ids[parent.call_id] = parent.id
     token = agent._task_queue.task_context.set(parent.id)
     try:
-        return await agent.object_method_executor(object_id, method_name, arguments or {})
+        options = {"goal_id": goal_id} if goal_id is not None else {}
+        return await agent.object_method_executor(object_id, method_name, arguments or {}, **options)
 
     finally:
         agent._task_queue.task_context.reset(token)
@@ -105,8 +122,192 @@ def test_only_object_executor_is_added_to_direct_tools(object_agent):
     assert agent._functions["object_method_executor"] == agent.object_method_executor
     assert not {"get_attr", "set_attr", "get_object_info", "get_object_method_schema"} & agent.tools.keys()
     schema = build_tool_payloads(agent.object_method_executor)["openai"]["function"]
-    assert set(schema["parameters"]["properties"]) == {"object_id", "method_name", "arguments"}
+    assert set(schema["parameters"]["properties"]) == {"object_id", "method_name", "arguments", "goal_id"}
+    assert "goal_id" not in schema["parameters"]["required"]
     assert schema["returns"] == {"anyOf": [{"type": "object"}, {"type": "string"}]}
+
+
+def test_object_info_lists_attribute_names_and_registered_methods(object_agent):
+    class PageWithProperty(Page):
+        @property
+        def url(self) -> str:
+            raise AssertionError("object info must not evaluate the property")
+
+    _, manager, _, _, _ = object_agent
+    directory = ObjectToolsMethods(PageWithProperty, {"title": PageWithProperty.title})
+    manager.set_method_catalog("demo", {PageWithProperty: directory})
+    object_id = manager.create_proxy(PageWithProperty(), "demo", "create")
+
+    info = manager.get_object_info(object_id)
+
+    assert info["object_class_name"] == "PageWithProperty"
+    proxy = manager._get_object_proxy(object_id)
+    assert proxy.class_name == info["object_class_name"]
+    assert proxy.expire_at() == info["expired_at"]
+    assert info["attributes"] == ["calls", "url"]
+    assert info["methods"] == ["title"]
+    assert manager.get_object_method_schema(object_id, "title")["schema"]["name"] == "title"
+
+
+def test_object_tools_skill_uses_external_tool_chain(object_agent, tmp_path):
+    async def scenario():
+        agent, _, directory, _, _ = object_agent
+        agent.tools = {}
+        agent._functions.clear()
+        agent._load_internal_tools()
+        agent.functions_default_setting["run_external_tool"] = {"wait": True, "callback": "EXCEPTION"}
+        agent._skills = SkillManager(tmp_path, "default", agent.register_function, lambda _: None)
+        agent._skills.initiate()
+
+        source_name = "object_tools"
+        names = {
+            "get_active_object_list", "get_object_info", "get_object_method_schema",
+            "get_attr", "set_attr", "renew_object", "kill_object", "kill_object_many",
+        }
+        assert agent.tools["object_method_executor"] == agent.object_method_executor
+        assert not names & agent.tools.keys()
+        assert agent._skills.skills[source_name].tools.keys() == names
+        external = agent.list_external_tools()["external tools"][source_name]
+        assert {tool["tool_name"] for tool in external} == names
+        content = agent._skills.get_skill_content(source_name, {})
+        for name in names:
+            assert name in content
+            schema = agent.load_external_tool(source_name, name)
+            assert schema["name"] == name
+            assert schema["returns"]["type"] == "object"
+
+        manager = agent._skills.OBJECT_TOOL
+        manager.set_method_catalog("demo", {Page: directory})
+        first = manager.create_proxy(Page(), "demo", "create")
+        second = manager.create_proxy(Page(), "demo", "create")
+        other = manager.create_proxy(Page(), "demo", "other")
+        host = worker_host(agent, AsyncMock())
+        workers = [runtime_module.Worker(host), runtime_module.Worker(host)]
+        host.workers.extend(workers)
+
+        async def call(tool_name, **arguments):
+            await asyncio.wait_for(agent.handle_response(Prompts(ToolCall(
+                "run_external_tool", tool_name, {
+                    "source_name": source_name, "tool_name": tool_name, "arguments": arguments,
+                },
+            ))), timeout=2)
+            child = agent._get_task_lookup()[agent._last_call_ids[tool_name]]
+            assert child.status is TaskStatus.DONE, child.exceptions
+            assert child.is_wait and child.callback is CallbackMode.CALL
+            return child.results["result"]
+
+        try:
+            listed = await call("get_active_object_list")
+            assert listed["objects"]["demo"] == {"create": [first, second], "other": [other]}
+            info = await call("get_object_info", object_id=first)
+            assert info["object_class_name"] == "Page"
+            method = await call("get_object_method_schema", object_id=first, method_name="title")
+            assert method["schema"]["name"] == "title"
+            assert (await call("get_attr", object_id=first, attribute="calls"))["value"] == 0
+            assert (await call("set_attr", object_id=first, attribute="calls", value=2))["new_value"] == 2
+            assert (await call("renew_object", object_id=first, new_ttl=30.0))["ttl"] == 30.0
+            assert (await call("kill_object", object_id=first))["object_id"] == [first]
+            assert (await call("kill_object_many", skill_name="demo", method_name="create"))["object_id"] == [second]
+            assert manager.get_active_object_list()["objects"]["demo"] == {"other": [other]}
+
+        finally:
+            for worker in workers:
+                await worker.kill(join=False)
+                await worker.running_loop
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("async_factory", [True, False])
+def test_object_goal_is_inherited_by_new_children(object_agent, tmp_path, async_factory):
+    async def scenario():
+        agent, manager, _, _, _ = object_agent
+        agent._store = AgentStore(tmp_path)
+        agent._goals = AgentGoalManager(agent._store)
+        agent._persistence_lock = asyncio.Lock()
+        agent._skills.skills = {}
+        agent._skills.tools_default_setting = {"demo": {"open_object": {"wait": True}}}
+        first_goal = await agent._goals.create_goal("父目标", "创建对象")
+        other_goal = await agent._goals.create_goal("另一个目标", "创建子对象")
+        directory = ObjectToolsMethods(GoalObject, {
+            "make_child": GoalObject.make_child,
+            "make_child_sync": GoalObject.make_child_sync,
+            "return_self": GoalObject.return_self,
+            "label": GoalObject.label,
+        })
+        directory.sub_object_methods.update({
+            "make_child": [GoalObject],
+            "make_child_sync": [GoalObject],
+            "return_self": [GoalObject],
+        })
+        directory.settings.update({method: {"wait": True} for method in directory.methods})
+        manager.set_method_catalog("demo", {GoalObject: directory})
+
+        async def open_async() -> GoalObject:
+            return GoalObject()
+
+        def open_sync() -> GoalObject:
+            return GoalObject()
+
+        factory = open_async if async_factory else open_sync
+        agent._functions["open_object"] = manager.register("demo", "open_object", factory, {GoalObject}, {GoalObject})
+
+        host = worker_host(agent, AsyncMock())
+        worker = runtime_module.Worker(host)
+        host.workers.append(worker)
+        try:
+            parent = AgentTask(function={"run_external_tool": agent.run_external_tool}, call_id="factory")
+            agent._task_queue.tasks[parent.id] = parent
+            agent._last_call_ids[parent.call_id] = parent.id
+            token = agent._task_queue.task_context.set(parent.id)
+            try:
+                parent_id = await asyncio.wait_for(
+                    agent.run_external_tool("demo", "open_object", goal_id=first_goal), timeout=2
+                )
+
+            finally:
+                agent._task_queue.task_context.reset(token)
+
+            assert manager._get_object_proxy(parent_id).default_goal_id == first_goal
+            original = agent._store.get_goal(first_goal)
+            factory_task_id = original.tasks[0].task_id
+            restored_queue = AgentTaskQueue(max_accomplished_task=10)
+            await restored_queue.from_dict(agent._store.load_state().tasks, agent._functions)
+            assert restored_queue.tasks[factory_task_id].goal_id == first_goal
+
+            method = "make_child" if async_factory else "make_child_sync"
+            result = await submit_from_parent(agent, parent_id, method, goal_id=other_goal)
+            child_id = result["result"]
+            assert manager._get_object_proxy(child_id).default_goal_id == other_goal
+            assert manager._get_object_proxy(parent_id).default_goal_id == first_goal
+
+            created = agent._store.get_goal(other_goal)
+            creation_task = created.tasks[0]
+            assert creation_task.step_id == created.steps[0].id
+            assert creation_task.task_id not in agent._store.load_state().tasks["pending"]
+
+            await agent._goals.move_on(other_goal, "使用子对象")
+            result = await submit_from_parent(agent, child_id, "label")
+            assert result["result"] == "example"
+            used = agent._store.get_goal(other_goal)
+            assert used.tasks[1].step_id == used.steps[-1].id
+
+            reused = await submit_from_parent(agent, parent_id, "return_self", goal_id=other_goal)
+            assert reused["result"] == parent_id
+            assert manager._get_object_proxy(parent_id).default_goal_id == first_goal
+
+            await agent._goals.set_goal_status(other_goal, "DONE")
+            result = await submit_from_parent(agent, child_id, "label")
+            assert result["result"] == "example"
+            assert len(agent._store.get_goal(other_goal).tasks) == 3
+            with pytest.raises(ValueError, match="已结束"):
+                await submit_from_parent(agent, child_id, "label", goal_id=other_goal)
+
+        finally:
+            await worker.kill(join=False)
+            await worker.running_loop
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("mode", ["NEVER", "CALL", "EXCEPTION", "ALWAYS"])

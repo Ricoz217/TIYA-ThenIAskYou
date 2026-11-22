@@ -395,18 +395,18 @@ def test_list_tasks_status_limits_each_category_and_keeps_unread_entries(tmp_pat
     agent.get_tasks_list = tasks
     agent._task_queue.show_tasks.update(task["task_id"] for task in tasks()["accomplished"])
 
-    first = agent.list_tasks_status()
+    first = agent.list_tasks()
     assert first == {category: entries[-10:] for category, entries in tasks().items()}
     assert agent._task_queue.show_tasks == {"accomplished-0", "accomplished-1"}
 
-    assert agent.list_tasks_status(tail=0) == {"schedule": [], "running": [], "accomplished": []}
+    assert agent.list_tasks(tail=0) == {"schedule": [], "running": [], "accomplished": []}
     with pytest.raises(ValueError, match="tail"):
-        agent.list_tasks_status(tail=-1)
+        agent.list_tasks(tail=-1)
 
-    second = agent.list_tasks_status(tail=1)
+    second = agent.list_tasks(tail=1)
     assert second["accomplished"] == [{"task_id": "accomplished-1"}]
     assert agent._task_queue.show_tasks == {"accomplished-0"}
 
-    all_statuses = agent.list_tasks_status(list_all=True, tail=1)
+    all_statuses = agent.list_tasks(list_all=True, tail=1)
     assert all_statuses["accomplished"] == [{"task_id": "accomplished-11"}]
     assert agent._task_queue.show_tasks == {"accomplished-0"}

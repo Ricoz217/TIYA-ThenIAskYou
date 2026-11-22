@@ -29,7 +29,7 @@ from PIL import Image
 
 from TIYA.markdown_heading_tree import parse_markdown_to_nested_dict
 from TIYA.LLM_connect import build_tool_payloads
-from TIYA.config import BASE_SKILL_DIR, ROOT_DIR, SETTING_CFG
+from TIYA.config import BASE_SKILL_DIR, EXTERNAL_SKILL_DIR, ROOT_DIR, SETTING_CFG
 from TIYA.utils import httpx_downloader
 from TIYA.file_cache import add_file, add_file_async
 from TIYA.logger import get_logger
@@ -168,7 +168,7 @@ class SkillManager:
 
     def install_skill(self, path: str) -> list[dict[str, str]]:
         """
-        安装指定路径的SKILL。
+        安装当前 Agent level 可用的 SKILL。
         :param path: SKILL文件夹的路径。
         :return: 成功: 当前所有已安装的SKILL的列表; 失败: 抛出异常
         """
@@ -180,21 +180,24 @@ class SkillManager:
             raise ValueError(f"Invalid SKILL folder: {self._decorate_path(source)}")
 
         skill_metadata = self._read_skill_frontmatter(source / "SKILL.md")
+        config = self._read_skill_tools_config(source / "tools.json")
+        if not self.allows_skill(source, config):
+            raise ValueError(f"当前 Agent level 不允许加载 SKILL <{skill_metadata.name}>")
+
         if skill_metadata.name in self.skills:
             raise FileExistsError(f"SKILL already installed: {skill_metadata.name}")
 
-        target = (self.skills_dir / source.name).resolve()
+        target = source
+        if not source.is_relative_to(BASE_SKILL_DIR) and not source.is_relative_to(EXTERNAL_SKILL_DIR):
+            target = (self.skills_dir / source.name).resolve()
+
         if source != target:
-            if source.is_relative_to(BASE_SKILL_DIR):
-                target = source
+            if target.exists():
+                raise FileExistsError(f"Has same SKILL folder name in Agent skill root: {self._decorate_path(target)}")
 
-            else:
-                if target.exists():
-                    raise FileExistsError(f"Has same SKILL folder name in Agent skill root: {self._decorate_path(target)}")
+            shutil.copytree(source, target)
 
-                shutil.copytree(source, target)
-
-        self._register_skill(skill_metadata, target)
+        self._register_skill(skill_metadata, target, config)
         return self.list_skills()
 
     def load_skill(self, skill_name: str) -> dict:
@@ -227,8 +230,12 @@ class SkillManager:
             return self.list_skills()
 
         skill: SKILL = self.skills[skill_name]
-        if skill.root.resolve().is_relative_to(BASE_SKILL_DIR):
+        source = skill.root.resolve()
+        if source.is_relative_to(BASE_SKILL_DIR):
             raise PermissionError(f"Base skill <{skill_name}> can't uninstall")
+
+        if source.is_relative_to(EXTERNAL_SKILL_DIR):
+            raise PermissionError(f"Shared skill <{skill_name}> can't uninstall from a single Agent")
 
         disable_folder = self.skills_dir / ".disable"
         disable_folder.mkdir(exist_ok=True, parents=True)
@@ -693,8 +700,35 @@ class SkillManager:
 
     def initiate(self):
         """初始化 SKILL 的入口，可以在此加入外部包装好的 Tool 的 HOOK"""
-        source = BASE_SKILL_DIR / "skill_installer"
         self._install_exist_skills()
+        self._register_skill_installer_tools()
+
+        source = BASE_SKILL_DIR / "object_tools"
+        skill = self.skills.get(source.name)
+        if skill is None or skill.root != source:
+            return
+
+        manager = self.OBJECT_TOOL
+        for function in (
+            manager.get_active_object_list,
+            manager.get_object_info,
+            manager.get_object_method_schema,
+            manager.get_attr,
+            manager.set_attr,
+            manager.renew_object,
+            manager.kill_object,
+            manager.kill_object_many,
+        ):
+            name = function.__name__
+            self._register_helper(function, source=source, source_name=skill.name, display_name=name)
+            skill.tools[name] = function
+
+    def _register_skill_installer_tools(self) -> None:
+        source = BASE_SKILL_DIR / "skill_installer"
+        skill = self.skills.get(source.name)
+        if skill is None or skill.root != source:
+            return
+
         self._register_helper(
             self.install_skill,
             source = source,
@@ -781,22 +815,19 @@ class SkillManager:
         )
 
     def _install_exist_skills(self):
-        for path in BASE_SKILL_DIR.iterdir():
-            if not path.is_dir():
+        for root in (BASE_SKILL_DIR, self.skills_dir, EXTERNAL_SKILL_DIR):
+            if not root.is_dir():
                 continue
 
-            try:
-                self.install_skill(str(path))
+            for path in root.iterdir():
+                if not path.is_dir():
+                    continue
 
-            except ValueError:
-                continue
+                try:
+                    self.install_skill(str(path))
 
-        for path in self.skills_dir.iterdir():
-            try:
-                self.install_skill(str(path))
-
-            except ValueError:
-                continue
+                except (ValueError, FileExistsError):
+                    continue
 
     def _resolve_path(self, path: str | Path) -> Path:
         p = str(path)
@@ -916,6 +947,13 @@ class SkillManager:
             blacklist=_read_rules("blacklist"),
         )
 
+    def allows_skill(self, source: Path, config: SkillToolsConfig | None = None) -> bool:
+        """检查 SKILL 配置是否允许当前 Agent level。"""
+        if config is None:
+            config = self._read_skill_tools_config(source / "tools.json")
+
+        return not config.agent_levels or self.agent_level in config.agent_levels
+
     def apply_object_tool_settings(self, skill: SKILL, class_names: dict[type, str] | None = None) -> None:
         """将 tools.json 中的类方法配置应用到已注册的对象方法目录。"""
         settings = self.tools_default_setting.get(skill.name, {})
@@ -933,7 +971,7 @@ class SkillManager:
         if config is None:
             config = self._read_skill_tools_config(skill.root / "tools.json")
 
-        if config.agent_levels and self.agent_level not in config.agent_levels:
+        if not self.allows_skill(skill.root, config):
             return
 
         # 读取工具文件脚本，获取所有的工具，同时进入对象管理
@@ -1433,7 +1471,7 @@ class SkillManager:
         _clear(issues)
         return issues
 
-    def _register_skill(self, data: SkillMetadata, source: Path) -> SKILL:
+    def _register_skill(self, data: SkillMetadata, source: Path, config: SkillToolsConfig) -> SKILL:
         metadata = data.metadata.get("metadata")
         metadata_version = metadata.get("version", "") if isinstance(metadata, dict) else ""
         version = str(data.metadata.get("version", metadata_version)).strip()
@@ -1443,15 +1481,12 @@ class SkillManager:
         new_skill.md_content = {data.name: content_tree}
         new_skill.md_title_tree = {data.name: title_tree}
 
-        bundled = source.is_relative_to(BASE_SKILL_DIR)
-        has_addition_tools = not bundled and self._check_skill_addition_tools(new_skill)
-        config = self._read_skill_tools_config(source / "tools.json") if bundled or has_addition_tools else None
         self.skills[new_skill.name] = new_skill
-        if config is not None:
-            if bundled:
-                self.tools_default_setting[new_skill.name] = config.tools_setting
-            else:
-                self._load_skill_addition_tools(new_skill, config)
+        if source.is_relative_to(BASE_SKILL_DIR):
+            self.tools_default_setting[new_skill.name] = config.tools_setting
+
+        elif self._check_skill_addition_tools(new_skill):
+            self._load_skill_addition_tools(new_skill, config)
 
         return new_skill
 
