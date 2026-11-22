@@ -33,7 +33,7 @@ class PinPolicy:
 
     keep_skills: frozenset[str] = frozenset()
     keep_tools: frozenset[ToolKey] = frozenset()
-    optional_token_budget: int = 2048
+    optional_token_budget: int = 20480
 
 
 def compose_pin(

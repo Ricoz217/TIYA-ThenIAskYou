@@ -89,7 +89,7 @@ def test_object_method_schema_uses_skill_catalog(tmp_path, monkeypatch):
         '{"blacklist": ["Session.blocked"]}', encoding="utf-8",
     )
     skill = SKILL(name="demo_schema", description="demo", root=tmp_path)
-    skills = SkillManager(tmp_path, "default", lambda **kwargs: None, lambda _: None, lambda _: None)
+    skills = SkillManager(tmp_path, "default", lambda **kwargs: None, lambda _: None)
     skills._load_skill_addition_tools(skill)
     tools, classes = skills._getmember_from_python_package(skill.name, tools_dir)
     manager = skills.OBJECT_TOOL

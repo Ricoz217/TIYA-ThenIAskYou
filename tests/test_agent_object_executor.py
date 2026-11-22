@@ -280,7 +280,7 @@ def test_executor_uses_recursively_discovered_skill_methods(tmp_path, monkeypatc
     agent._functions_source_mapping = {}
     agent._functions_name_mapping = {}
     agent.tools = {}
-    skills = SkillManager(tmp_path / "agent", "default", agent.register_function, lambda _: None, lambda _: None)
+    skills = SkillManager(tmp_path / "agent", "default", agent.register_function, lambda _: None)
     agent._skills = skills
 
     skill_name = "executor_demo"

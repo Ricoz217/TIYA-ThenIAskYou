@@ -423,9 +423,6 @@ def test_read_image_validates_input_and_preserves_small_static_images(tmp_path, 
     hash_name = image_cache.add_file(content, "IMAGE")
     first = asyncio.run(tools.read_image(path="image.png"))
     second = asyncio.run(tools.read_image(hash_name=hash_name))
-    skills = SkillManager(tmp_path, "default", lambda _: None, lambda _: None)
-    with pytest.raises(NotImplementedError, match=r"basic_ops\.read_image"):
-        skills.get_content("%TEMP%/image.png", image_mode=True)
 
     batch, count = tools.peek_image_batch()
     assert count == 2
@@ -889,7 +886,7 @@ def test_basic_ops_registers_directly_and_protects_the_packaged_skill(tmp_path, 
     agent._functions = {}
     agent._functions_name_mapping = {}
     agent._functions_source_mapping = {}
-    agent._skills = SkillManager(tmp_path, "default", agent.register_function, lambda _: None, lambda _: None)
+    agent._skills = SkillManager(tmp_path, "default", agent.register_function, lambda _: None)
     events = []
 
     def enqueue(**event):
@@ -996,7 +993,7 @@ def test_shell_can_run_through_existing_agent_tasks(tmp_path, monkeypatch):
         }
         agent.tools = {}
         agent._load_internal_tools()
-        agent._skills = SkillManager(tmp_path, "default", agent.register_function, lambda _: None, lambda _: None)
+        agent._skills = SkillManager(tmp_path, "default", agent.register_function, lambda _: None)
         agent._tool_events = {}
         agent._tool_event_task = None
         agent._initiated = True

@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -79,6 +80,38 @@ def test_skill_level_filters_external_skills_and_docs_only_skills(tmp_path):
 
     assert general.list_skills() == []
     assert specialist.skills["with_tools"].tools["example"]() == "ready"
+
+
+def test_skill_paths_share_the_basic_ops_workspace(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    manager = SkillManager(Path("agent"), "general", Mock(), Mock())
+    (manager.temp_dir / "SKILL.md").write_text("---\nname: root_skill\ndescription: Example\n---\n", encoding="utf-8")
+    assert manager.is_skill(".")
+    assert {"root_skill": "Example"} in manager.install_skill(".")
+
+    nested = manager.temp_dir / "my_skill"
+    nested.mkdir()
+    (nested / "SKILL.md").write_text("---\nname: my_skill\ndescription: Example\n---\n", encoding="utf-8")
+    assert manager.is_skill("my_skill")
+    assert {"my_skill": "Example"} in manager.install_skill("./my_skill")
+
+    outside = tmp_path / "agent" / "outside"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text("---\nname: outside\ndescription: Example\n---\n", encoding="utf-8")
+    assert not manager.is_skill("../outside")
+    with pytest.raises(PermissionError):
+        manager.install_skill("../outside")
+
+    assert manager.is_skill(str(outside))
+    assert {"outside": "Example"} in manager.install_skill(str(outside))
+    with pytest.raises(FileNotFoundError, match=r": missing$") as error:
+        manager.install_skill("./missing")
+
+    assert str(manager.temp_dir) not in str(error.value)
+
+    reopened = SkillManager(Path("agent"), "general", Mock(), Mock())
+    reopened.initiate()
+    assert {"root_skill", "my_skill", "outside"} <= reopened.skills.keys()
 
 
 def test_level_gate_applies_to_builtin_manual_registration(tmp_path, monkeypatch):

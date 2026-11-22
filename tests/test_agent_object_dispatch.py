@@ -218,6 +218,67 @@ def test_object_tools_skill_uses_external_tool_chain(object_agent, tmp_path):
     asyncio.run(scenario())
 
 
+def test_install_skill_registers_external_tools_at_runtime(object_agent, tmp_path):
+    async def scenario():
+        agent, _, _, _, _ = object_agent
+        agent.tools = {}
+        agent._functions.clear()
+        agent._load_internal_tools()
+        agent.functions_default_setting["run_external_tool"] = {"wait": True, "callback": "EXCEPTION"}
+        agent._skills = SkillManager(tmp_path / "agent", "default", agent.register_function, lambda _: None)
+        agent._skills.initiate()
+
+        source = agent._skills.temp_dir / "runtime_demo"
+        tools = source / "tools"
+        tools.mkdir(parents=True)
+        (source / "SKILL.md").write_text("---\nname: runtime_demo\ndescription: Demo\n---\n# Demo\n", encoding="utf-8")
+        (source / "tools.json").write_text(
+            '{"blacklist": ["blocked"], "tools_setting": {"ping": {"wait": true, "callback": "CALL"}}}',
+            encoding="utf-8",
+        )
+        (tools / "__init__.py").write_text(
+            "__all__ = ['ping', 'blocked']\n"
+            "def ping() -> str:\n    return 'pong'\n"
+            "def blocked() -> str:\n    return 'blocked'\n"
+            "def helper() -> str:\n    return 'helper'\n",
+            encoding="utf-8",
+        )
+        host = worker_host(agent, AsyncMock())
+        workers = [runtime_module.Worker(host), runtime_module.Worker(host)]
+        host.workers.extend(workers)
+
+        async def call(source_name, tool_name, **arguments):
+            await asyncio.wait_for(agent.handle_response(Prompts(ToolCall(
+                "run_external_tool", tool_name, {
+                    "source_name": source_name, "tool_name": tool_name, "arguments": arguments,
+                },
+            ))), timeout=2)
+            child = agent._get_task_lookup()[agent._last_call_ids[tool_name]]
+            assert child.status is TaskStatus.DONE, child.exceptions
+            return child.results["result"]
+
+        try:
+            assert isinstance(agent.load_external_tool("runtime_demo", "ping"), str)
+            installed = await call("skill_installer", "install_skill", path="./runtime_demo")
+            assert {"runtime_demo": "Demo"} in installed
+            external = agent.list_external_tools()["external tools"]
+            assert [tool["tool_name"] for tool in external["runtime_demo"]] == ["ping"]
+            assert agent.load_external_tool("runtime_demo", "ping")["returns"] == {"type": "string"}
+            assert await call("runtime_demo", "ping") == "pong"
+            installer_tools = {tool["tool_name"] for tool in external["skill_installer"]}
+            assert installer_tools == {
+                "install_skill", "load_skill", "list_skills", "uninstall_skill", "get_skill_content", "is_skill",
+            }
+            assert agent._skills.tools_default_setting["skill_installer"].keys() == installer_tools
+
+        finally:
+            for worker in workers:
+                await worker.kill(join=False)
+                await worker.running_loop
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("async_factory", [True, False])
 def test_object_goal_is_inherited_by_new_children(object_agent, tmp_path, async_factory):
     async def scenario():
@@ -559,7 +620,7 @@ def test_skill_loads_aliased_object_method_settings(tmp_path):
         },
     }), encoding="utf-8")
     skill = SKILL(name="dispatch_demo", description="demo", root=tmp_path)
-    skills = SkillManager(tmp_path, "default", lambda **kwargs: None, lambda _: None, lambda _: None)
+    skills = SkillManager(tmp_path, "default", lambda **kwargs: None, lambda _: None)
     skills._load_skill_addition_tools(skill)
     assert skills.tools_default_setting[skill.name]["create"] == {"callback": "ALWAYS"}
     assert next(iter(skill.classes.values())).settings["title"] == {"wait": True, "callback": "EXCEPTION"}

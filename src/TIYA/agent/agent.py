@@ -88,7 +88,7 @@ class BaseAgent:
     """Agent基类，不实现任何业务逻辑"""
     pin_policy: PinPolicy | None = None
     _acm: AgentACM | None = None
-    _TOOL_EVENT_LIMIT = 64
+    _TOOL_EVENT_LIMIT = 512
     _TOOL_EVENT_BYTES = 16 * 1024
     _TOOL_EVENT_BATCH_BYTES = 24 * 1024
     _TOOL_EVENT_RETRY_DELAY = 1.0
@@ -1829,8 +1829,8 @@ class BaseAgent:
             *,
             tool_names: Mapping[str, str],
     ) -> tuple[Context, Prompts]:
-        policy = self.pin_policy or PinPolicy(optional_token_budget=min(2048, limit // 4))
-        policy = replace(policy, keep_skills=policy.keep_skills | {"goal", "acm"})
+        policy = self.pin_policy or PinPolicy(optional_token_budget=min(20480, limit // 4))
+        policy = replace(policy, keep_skills=policy.keep_skills | {"goal", "acm", "basic_ops"})
         return compose_pin(
             source,
             history=history,
