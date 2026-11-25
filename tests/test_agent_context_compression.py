@@ -278,18 +278,14 @@ def test_summary_timeline_uses_execution_task_and_inserts_unseen_task_events():
     assert all("完整参数" not in str(line) and "完整结果" not in str(line) for line in tools)
 
 
-def test_summary_restores_legacy_input_spans():
-    original = "请重跑验证"
-    prefix = "上一轮压缩内容\n\n"
-    merged = TextPrompt("user", prefix + original, create_time="100")
-    merged.native[compression._FIRST_PROMPT_INPUT_SPANS] = [[len(prefix), len(merged.text)]]
-    event = AgentHistory(HistoryType.USER_ASK, Prompts(merged).to_dict())
+def test_summary_keeps_user_text_that_looks_like_a_reset_tool_result():
+    prompt = TextPrompt("user", "上一窗口工具结果 (read_file, task_id=example):\n请检查这条记录", create_time="100")
+    event = AgentHistory(HistoryType.USER_ASK, Prompts(prompt).to_dict())
 
-    line, = compression._dialog_lines(Context(merged), (), [event], {})
+    line, = compression._dialog_lines(Context(prompt), (), [event], {})
 
     assert isinstance(line, compression.CompressTextLine)
-    assert line.prompt.text == original
-    assert line.time == 100
+    assert line.prompt is prompt
 
 
 def test_compress_bounds_large_dialog_and_uses_the_execution_task_id(tmp_path, monkeypatch):

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 
-from TIYA.LLM_connect import Context, TextPrompt, ToolCall, ToolResponse
+from TIYA.LLM_connect import Context, ToolCall, ToolResponse
 from TIYA.agent.agent_structure import AgentHistory, HistoryType
 from TIYA.markdown_heading_tree import parse_markdown_to_nested_dict
 
@@ -16,10 +15,6 @@ ToolKey = tuple[str, str]
 SkillReader = Callable[[str, dict], str]
 ToolSchemaReader = Callable[[str, str], dict | str]
 _BUILTIN_SKILLS = frozenset({"basic_ops"})
-_PIN_CONTENT = "tiya_pin_content"
-_PIN_ASSET = "tiya_pin_asset"
-_PIN_ASSET_SPANS = "tiya_pin_asset_spans"
-_PIN_SECTIONS = frozenset({"skill_content", "tool_schema", "object_tool_schema"})
 _SKILL_LOADERS = frozenset({"load_skill", "get_skill_content", "load_tools_from_python_file"})
 _OBJECT_SCHEMA_TOOL = ("object_tools", "get_object_method_schema")
 _WRAPPERS_AND_ERRORS = frozenset({
@@ -159,12 +154,6 @@ def _collect(
     seen_calls = set()
     counted_calls = set()
     for prompt in context:
-        if isinstance(prompt, TextPrompt):
-            if previous is None:
-                _restore_content(content, prompt)
-
-            continue
-
         if not isinstance(prompt, ToolCall) or prompt.call_id in seen_calls or not isinstance(prompt.arguments, dict):
             continue
 
@@ -221,54 +210,6 @@ def _collect(
             usage.use_tool(source, tool)
 
     return content, usage
-
-
-def _restore_content(content: PinContent, prompt: TextPrompt) -> None:
-    snapshot = prompt.native.get(_PIN_CONTENT)
-    if isinstance(snapshot, dict):
-        content.skill_content.update(deepcopy(snapshot["skill_content"]))
-        content.tool_schema.update(deepcopy(snapshot["tool_schema"]))
-        content.object_tool_schema.update(deepcopy(snapshot["object_tool_schema"]))
-        return
-
-    # 旧窗口的 PIN 只记录了正文区间。
-    key = prompt.native.get(_PIN_ASSET)
-    if isinstance(key, list):
-        _restore_entry(content, key, prompt.text)
-
-    for asset, start, end in prompt.native.get(_PIN_ASSET_SPANS, ()):
-        if isinstance(asset, list):
-            _restore_entry(content, asset, prompt.text[start:end])
-
-
-def _restore_entry(content: PinContent, key: list, text: str) -> None:
-    if len(key) > 2 and text.startswith("# PIN · "):
-        # 旧存档把标题也保存在区间里。现在由分组统一生成标题。
-        text = text.partition("\n")[2]
-
-    match key:
-        case [str(name)] if name in _PIN_SECTIONS:
-            section = _parse_schema(text)
-            if section is not None:
-                getattr(content, name).update(section)
-        case ["skill", str(skill_name), *selection]:
-            _add_skill(content, skill_name, text, whole=selection == ["{}"])
-        case ["tool", str(skill_name), str(tool_name)]:
-            _add_tool(content, skill_name, tool_name, _parse_schema(text))
-        case ["method", str(skill_name), str(class_key), str(method_name)]:
-            schema = _parse_schema(text)
-            if schema is not None:
-                _save_method_schema(content, _ObjectMethod(skill_name, class_key, method_name), schema)
-
-
-def _parse_schema(text: str) -> dict | None:
-    try:
-        schema = json.loads(text.removeprefix("```json\n").removesuffix("\n```"))
-
-    except json.JSONDecodeError:
-        return None
-
-    return schema if isinstance(schema, dict) else None
 
 
 def _collect_skill_load(

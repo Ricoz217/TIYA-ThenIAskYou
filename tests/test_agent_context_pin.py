@@ -3,7 +3,7 @@ import json
 
 from TIYA.LLM_connect import ChatConfig, Context, Prompts, SystemPrompt, TextPrompt, ToolCall, ToolInput, ToolResponse
 from TIYA.agent.agent_context_compression import compress
-from TIYA.agent.agent_context_pin import _PIN_ASSET_SPANS, PinContent, PinPolicy, collect_pin_content
+from TIYA.agent.agent_context_pin import PinContent, PinPolicy, collect_pin_content
 from TIYA.agent_tools.goal.tools.agent_goal import AgentGoalManager
 from TIYA.agent.agent_store import AgentSnapshot, AgentStore
 from TIYA.agent.agent_structure import AgentHistory, HistoryType
@@ -205,20 +205,6 @@ def test_pin_carries_successfully_loaded_assets_from_sqlite_history(tmp_path):
     second.append(next_prompt)
     unused = collect_pin_content(second)
     assert not unused.skill_content and not unused.tool_schema
-
-
-def test_pin_restores_old_asset_spans():
-    source = Context()
-    body = '# PIN · 工具格式 external/read\n{"source_name":"external","tool_name":"read","parameters":{}}'
-    archived = TextPrompt("user", f"旧窗口说明\n{body}")
-    archived.native[_PIN_ASSET_SPANS] = [(["tool", "external", "read"], len("旧窗口说明\n"), len(archived.text))]
-    source.append(archived)
-    _use(source, "use", "external", "read")
-
-    retained = collect_pin_content(source)
-    assert retained.tool_schema == {
-        "external": {"read": {"source_name": "external", "tool_name": "read", "parameters": {}}},
-    }
 
 
 def test_pin_retains_assets_used_by_visible_calls_and_registered_background_tasks():

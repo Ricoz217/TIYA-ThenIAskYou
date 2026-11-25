@@ -144,6 +144,9 @@ def test_acm_is_included_in_the_startup_prompt(tmp_path):
         first = await agent._inject_initiate_prompt()
         assert len(first.prompts) == 1
         assert "初始化说明" in str(first) and "先核对改动。" in str(first)
+        history = AgentHistoryManager(10)
+        history.llm_ask(first.to_dict())
+        assert _dialog_lines(Context(first), (), tuple(history.history), {}) == []
 
     asyncio.run(run())
 

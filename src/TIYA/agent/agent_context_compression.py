@@ -31,10 +31,6 @@ _DIALOG_EVENTS = frozenset({HistoryType.USER_ASK, HistoryType.LLM_ASK, HistoryTy
 _TASK_WRAPPERS = frozenset({"run_external_tool", "object_method_executor", "create_task"})
 _TASK_EVENTS = frozenset({HistoryType.TASK_CREATE, HistoryType.TASK_DONE})
 _CALLBACK_PREFIX = "来自任务的callback请求:  \n```json\n"
-_RESET_RESULT_PREFIX = "上一窗口工具结果"
-_RESET_TOOL_REFERENCE = "tiya_reset_tool_reference"
-_FIRST_PROMPT_INPUTS = "tiya_first_prompt_inputs"
-_FIRST_PROMPT_INPUT_SPANS = "tiya_first_prompt_input_spans"
 PinBuilder = Callable[[Context, Sequence[AgentHistory], PinContent | None], PinContent]
 _ToolLineKind = Literal["tool_call", "tool_response"]
 
@@ -223,7 +219,7 @@ def _assemble_first_prompt(
     for prompt in pending or ():
         if isinstance(prompt, ToolResponse):
             task_id = call_ids.get(prompt.call_id, "")
-            title = f"{_RESET_RESULT_PREFIX} ({prompt.function_name}, task_id={task_id or '未知'}):"
+            title = f"上一窗口工具结果 ({prompt.function_name}, task_id={task_id or '未知'}):"
             result = json.dumps(prompt.response, ensure_ascii=False, default=str)
             input_texts.append(f"{title}\n{result}")
             input_records.append({
@@ -441,14 +437,17 @@ def _dialog_lines(
                                 task, float(record["time"]), "tool", "tool_response", tool_names,
                             ))
 
+                elif _ACM_DIGEST in prompt.native:
+                    continue
+
                 else:
-                    messages = _history_texts(prompt)
+                    messages = [prompt]
 
                 for message in messages:
-                    if not message.text and _RESET_TOOL_REFERENCE not in message.native:
+                    if not message.text:
                         continue
 
-                    tool_lines = _text_tool_lines(message, event.event_type, tasks, tool_names)
+                    tool_lines = _callback_lines(message, event.event_type, tasks, tool_names)
                     if tool_lines is not None:
                         fallback.extend(tool_lines)
 
@@ -469,40 +468,6 @@ def _dialog_lines(
     lines.sort(key=lambda line: line.time)
 
     return lines
-
-
-def _history_texts(prompt: TextPrompt) -> list[TextPrompt]:
-    records = prompt.native.get(_FIRST_PROMPT_INPUTS)
-    if records is not None:
-        texts = []
-        for record in records:
-            text = TextPrompt.from_dict(record)
-            text.native = record.get("native", {}).copy()
-            texts.append(text)
-
-        return texts
-
-    # 旧窗口只记录了原始输入的区间。
-    spans = prompt.native.get(_FIRST_PROMPT_INPUT_SPANS)
-    if spans is None:
-        return [] if _ACM_DIGEST in prompt.native else [prompt]
-
-    texts = []
-    for span in spans:
-        if isinstance(span, dict):
-            start, end = span["start"], span["end"]
-            text = TextPrompt(prompt.role, prompt.text[start:end], create_time=span["time"])
-            if "tool" in span:
-                text.native[_RESET_TOOL_REFERENCE] = span["tool"]
-
-        else:
-            # 旧窗口只保存字符区间，沿用合并消息的时间。
-            start, end = span
-            text = TextPrompt(prompt.role, prompt.text[start:end], create_time=prompt.time)
-
-        texts.append(text)
-
-    return texts
 
 
 def _execution_task(event: AgentHistory) -> dict | None:
@@ -603,41 +568,24 @@ def _prompt_tool_line(
     return line
 
 
-def _text_tool_lines(
+def _callback_lines(
         prompt: TextPrompt,
         event_type: HistoryType,
         tasks: Mapping[str, dict],
         tool_names: Mapping[str, str],
 ) -> list[CompressToolLine] | None:
     text = prompt.text
-    time = float(prompt.time)
-    if reference := prompt.native.get(_RESET_TOOL_REFERENCE):
-        task = tasks.get(reference["id"], reference)
-        if task["function"] in _TASK_WRAPPERS:
-            return []
-
-        return [_task_line(task, time, "tool", "tool_response", tool_names)]
-
-    reset_prefix = f"{_RESET_RESULT_PREFIX} ("
-    if text.startswith(reset_prefix):
-        reference = text.partition("\n")[0].removeprefix(reset_prefix).removesuffix("):")
-        function, separator, task_id = reference.rpartition(", task_id=")
-        if not separator or not function or function in _TASK_WRAPPERS:
-            return []
-
-        task = tasks.get(task_id, {"id": task_id if task_id != "未知" else "", "function": function})
-        return [_task_line(task, time, "tool", "tool_response", tool_names)]
-
     if event_type is not HistoryType.LLM_ASK or not text.startswith(_CALLBACK_PREFIX):
         return None
 
-    payload = text[len(_CALLBACK_PREFIX):].partition("\n```")[0]
+    payload = text.removeprefix(_CALLBACK_PREFIX).partition("\n```")[0]
     try:
         callbacks = json.loads(payload)
 
     except (ValueError, RecursionError):
         return []
 
+    time = float(prompt.time)
     lines = []
     for callback in callbacks if isinstance(callbacks, list) else ():
         if not isinstance(callback, dict):
