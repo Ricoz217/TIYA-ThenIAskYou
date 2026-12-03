@@ -1,0 +1,9 @@
+{
+  "tools_setting": {
+    "list_agent_neighbours": {"wait": true, "callback": "CALL"},
+    "send_agent_message": {"wait": true, "callback": "CALL"},
+    "get_agent_status": {"wait": true, "callback": "CALL"},
+    "close_sub_agent": {"wait": true, "callback": "CALL"}
+  }
+}
+

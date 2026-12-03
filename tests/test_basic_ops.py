@@ -497,6 +497,8 @@ def test_agent_retains_failed_image_batch_and_triggers_the_next_on_success(tmp_p
     async def run():
         agent = object.__new__(BaseAgent)
         agent._initiated = True
+        agent._initial_prompt_pending = False
+        agent._run_queue = None
         agent._suspending = False
         agent._react_times = agent._retry_times = 0
         agent._basic_ops = BasicOps(tmp_path, "disable", None)

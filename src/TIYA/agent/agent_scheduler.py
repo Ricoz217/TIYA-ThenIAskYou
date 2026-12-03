@@ -34,7 +34,8 @@ async def run_task(task_id: str, agent_id: str):
         return
 
     try:
-        await _AGENTS[agent_id].run_schedule_task(task_id)
+        agent = _AGENTS[agent_id]
+        await agent._scheduler.run_job(agent.run_schedule_task, task_id)
 
     except ReferenceError:
         _AGENTS.pop(agent_id, None)
@@ -72,6 +73,7 @@ class AsyncSchedulerManager:
         self.scheduler = AsyncIOScheduler(timezone=timezone)
         self.tasks_manager = tasks_manager
         self._job_lock = RLock()
+        self._running_jobs: set[asyncio.Task] = set()
 
     async def start(self, functions: dict[str, Callable]) -> None:
         loop = asyncio.get_running_loop()
@@ -97,17 +99,34 @@ class AsyncSchedulerManager:
 
         self.scheduler.resume()
 
-    async def shutdown(self) -> None:
+    async def run_job(self, function: Callable, task_id: str) -> None:
+        running = asyncio.current_task()
+        if running is None:
+            return
+
+        self._running_jobs.add(running)
+        try:
+            await function(task_id)
+        finally:
+            self._running_jobs.discard(running)
+
+    async def shutdown(self, *, save=True) -> None:
         if not self.scheduler.running:
             return
 
         self.scheduler.pause()
         loop = asyncio.get_running_loop()
         try:
-            await loop.run_in_executor(AGENT_EXECUTOR, self.save_task)
+            if save:
+                await loop.run_in_executor(AGENT_EXECUTOR, self.save_task)
 
         finally:
+            jobs = tuple(self._running_jobs)
+            for job in jobs:
+                job.cancel()
+
             self.scheduler.shutdown(wait=False)
+            await asyncio.gather(*jobs, return_exceptions=True)
 
     def save_task(self) -> None:
         """成对保存定时任务定义和运行状态，包括暂停的任务。"""

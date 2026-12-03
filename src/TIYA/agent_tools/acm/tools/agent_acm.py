@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import os
 import re
 from dataclasses import dataclass
@@ -51,7 +52,14 @@ class _Notebook:
 class AgentACM:
     """每个 Agent 一个实例。写磁盘成功后发布新的不可变快照。"""
 
-    def __init__(self, data_path: Path, *, max_tokens: int = 2000):
+    def __init__(
+            self,
+            data_path: Path,
+            *,
+            max_tokens: int = 2000,
+            offload: Callable[..., Awaitable] | None = None,
+    ):
+        self._offload = offload
         self.path = data_path / "acm.md"
         self.max_tokens = max_tokens
         self._notebook: _Notebook | None = None
@@ -82,7 +90,7 @@ class AgentACM:
         """
         key = _note_key(key)
         text = _note_text(text)
-        return await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, self._change, key, text)
+        return await self._write(self._change, key, text)
 
     async def delete_note(self, key: str) -> ACMMutationResult:
         """
@@ -91,7 +99,7 @@ class AgentACM:
         :return: 返回 key、changed 和操作后的整本 Markdown（markdown）。找不到该键时 changed 为 false，仍返回全本。
         """
         key = _note_key(key)
-        return await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, self._change, key, None)
+        return await self._write(self._change, key, None)
 
     async def read_note(self) -> str:
         """
@@ -105,7 +113,13 @@ class AgentACM:
         清空当前 Agent 的 ACM 笔记本，一次删除全部条目并保存空笔记本。
         :return: 返回 changed、删除的条目数 deleted 和清空后的完整 markdown。原本为空时 changed 为 false，deleted 为 0，仍返回完整 markdown。
         """
-        return await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, self._clear)
+        return await self._write(self._clear)
+
+    async def _write(self, function: Callable, *args):
+        if self._offload is not None:
+            return await self._offload(function, *args)
+
+        return await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, function, *args)
 
     def _load(self) -> ACMSnapshot:
         with self._write_lock:

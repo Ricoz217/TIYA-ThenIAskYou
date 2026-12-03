@@ -24,7 +24,7 @@ from TIYA.agent_tools.goal.tools.agent_goal import (
 
 AGENT_DATABASE_NAME = "agent.sqlite3"
 _APPLICATION_ID = 0x54494147
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS agent_events (
@@ -84,6 +84,11 @@ _GOAL_SCHEMA = (
     )""",
     "CREATE INDEX IF NOT EXISTS goal_task_order ON goal_tasks (goal_id, sequence)",
 )
+
+_GOAL_ACTIVITY_SCHEMA = """CREATE TABLE IF NOT EXISTS goal_activity (
+    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+    goal_id TEXT NOT NULL REFERENCES goals(id)
+)"""
 
 _EXPIRED_CHECKPOINTS = """
     SELECT id FROM agent_checkpoints
@@ -175,6 +180,17 @@ class AgentStore:
                 else:
                     for statement in _GOAL_SCHEMA:
                         connection.execute(statement)
+
+                connection.execute(_GOAL_ACTIVITY_SCHEMA)
+                if version > 0:
+                    connection.execute("""
+                        INSERT INTO goal_activity(slot, goal_id)
+                        SELECT 1, goals.id
+                        FROM agent_events JOIN goals ON goals.id = json_extract(payload, '$.event_id')
+                        WHERE json_extract(payload, '$.event_type') = 'GOAL'
+                          AND json_extract(payload, '$.event_data.action') = 'STEP_START'
+                        ORDER BY agent_events.sequence DESC LIMIT 1
+                    """)
 
                 connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
@@ -357,6 +373,19 @@ class AgentStore:
             for goal_id, target, status, working_on, result in reversed(rows)
         ]
 
+    def latest_moved_goal(self) -> GoalSummary | None:
+        with self._connection() as connection:
+            row = connection.execute("""
+                SELECT goals.id, target, status, json_extract(steps, '$[#-1].working_on'), result
+                FROM goal_activity JOIN goals ON goals.id = goal_activity.goal_id
+            """).fetchone()
+
+        if row is None:
+            return None
+
+        goal_id, target, status, working_on, result = row
+        return GoalSummary(goal_id, target, GoalStatus(status), working_on, result)
+
     def get_goal(self, goal_id: str) -> Goal:
         with self._connection() as connection, connection:
             connection.execute("BEGIN")
@@ -400,7 +429,13 @@ class AgentStore:
             ],
         )
 
-    def update_goal(self, goal_id: str, update: Callable[[Goal], None]) -> Goal:
+    def update_goal(
+            self,
+            goal_id: str,
+            update: Callable[[Goal], None],
+            *,
+            mark_move_on: bool = False,
+    ) -> Goal:
         """串行读取和更新目标。update 修改当前记录，无需自行提交。"""
         with self._connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -410,6 +445,12 @@ class AgentStore:
                 "UPDATE goals SET status=?, steps=?, result=? WHERE id=?",
                 (goal.status, _encode([asdict(step) for step in goal.steps]), goal.result, goal.goal_id),
             )
+            if mark_move_on:
+                connection.execute(
+                    "INSERT OR REPLACE INTO goal_activity(slot, goal_id) VALUES (1, ?)",
+                    (goal_id,),
+                )
+
             return goal
 
     def bind_goal_task(

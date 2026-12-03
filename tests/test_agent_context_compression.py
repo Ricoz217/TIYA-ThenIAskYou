@@ -19,6 +19,7 @@ def test_base_agent_overflow_installs_new_context_and_keeps_first_request(tmp_pa
     async def run():
         agent = BaseAgent.__new__(BaseAgent)
         agent._context = AgentContext(2)
+        agent.pin_policy = None
         old = agent._context.current_window
         old.append(SystemPrompt("baseline"))
         previous_summary = {"summary": "上一批独立摘要", "working_on": "", "major_tasks": []}
@@ -47,6 +48,8 @@ def test_base_agent_overflow_installs_new_context_and_keeps_first_request(tmp_pa
         agent.after_run = AsyncMock()
         agent.system_prefix_prompt = AsyncMock(return_value=None)
         agent._initiated = True
+        agent._initial_prompt_pending = False
+        agent._run_queue = None
         agent._suspending = False
         agent._retry_times = 0
         agent._react_times = 0

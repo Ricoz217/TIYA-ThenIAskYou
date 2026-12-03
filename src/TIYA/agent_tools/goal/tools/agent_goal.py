@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import partial
@@ -192,9 +192,16 @@ def _to_goal_info(goal: Goal) -> _GoalInfoResult:
 class AgentGoalManager:
     """Goal SKILL 的工具入口，后台访问 AgentStore，返回可发送给模型的字典。"""
 
-    def __init__(self, store: AgentStore, history: AgentHistoryManager | None = None):
+    def __init__(
+            self,
+            store: AgentStore,
+            history: AgentHistoryManager | None = None,
+            *,
+            offload: Callable[..., Awaitable] | None = None,
+    ):
         self._store = store
         self._history = history
+        self._offload = offload
         # 同一 Agent 的 Goal 写入和打标按同一个顺序完成。
         self._write_lock = asyncio.Lock()
 
@@ -207,7 +214,7 @@ class AgentGoalManager:
         """
         goal = Goal.create(target, working_on)
         async with self._write_lock:
-            await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, self._store.insert_goal, goal)
+            await self._run_io(self._store.insert_goal, goal)
             if self._history is not None:
                 step_id = goal.steps[0].id if goal.steps else None
                 self._history.goal_event("CREATE", goal.goal_id, step_id)
@@ -225,9 +232,7 @@ class AgentGoalManager:
         """
         # tail=0 时读一条以区分空库和主动请求空列表。
         stored_tail = 1 if tail == 0 else tail
-        summaries = await asyncio.get_running_loop().run_in_executor(
-            AGENT_EXECUTOR, self._store.list_goals, stored_tail
-        )
+        summaries = await self._run_io(self._store.list_goals, stored_tail)
         goals = [_to_goal_summary(goal) for goal in summaries] if tail else []
         return {
             "goals": goals,
@@ -237,8 +242,12 @@ class AgentGoalManager:
     async def list_active_goals(self) -> list[GoalSummaryResult]:
         """供 Agent 读取全部 ACTIVE 和 WAITING 目标的摘要，按创建顺序返回。"""
         query = partial(self._store.list_goals, active_only=True)
-        summaries = await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, query)
+        summaries = await self._run_io(query)
         return [_to_goal_summary(goal) for goal in summaries]
+
+    async def latest_moved_goal(self) -> GoalSummary | None:
+        """Read the most recently advanced goal, including a previously closed one."""
+        return await self._run_io(self._store.latest_moved_goal)
 
     async def get_goal(self, goal_id: str) -> _GoalInfoResult:
         """
@@ -266,7 +275,9 @@ class AgentGoalManager:
         """
         step = GoalStep.create(working_on)
         async with self._write_lock:
-            goal = await self._update_goal(goal_id, lambda goal: goal.move_on(step, result))
+            goal = await self._update_goal(
+                goal_id, lambda goal: goal.move_on(step, result), mark_move_on=True,
+            )
             if self._history is not None:
                 self._history.goal_event("STEP_START", goal_id, step.id)
 
@@ -305,7 +316,18 @@ class AgentGoalManager:
 
         return _to_goal_info(goal)
 
-    async def _update_goal(self, goal_id: str, update: Callable[[Goal], None]) -> Goal:
-        return await asyncio.get_running_loop().run_in_executor(
-            AGENT_EXECUTOR, self._store.update_goal, goal_id, update
-        )
+    async def _update_goal(
+            self,
+            goal_id: str,
+            update: Callable[[Goal], None],
+            *,
+            mark_move_on: bool = False,
+    ) -> Goal:
+        write = partial(self._store.update_goal, goal_id, update, mark_move_on=mark_move_on)
+        return await self._run_io(write)
+
+    async def _run_io(self, function: Callable, *args):
+        if self._offload is not None:
+            return await self._offload(function, *args)
+
+        return await asyncio.get_running_loop().run_in_executor(AGENT_EXECUTOR, function, *args)

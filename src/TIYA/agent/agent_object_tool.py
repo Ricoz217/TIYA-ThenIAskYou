@@ -888,6 +888,13 @@ class AgentObjectToolManager:
             message=message,
         )
 
+    async def close(self) -> None:
+        """Release all objects and wait for their close callbacks."""
+        for object_id in list(self._hook_objects):
+            self._kill_proxy(object_id)
+
+        await asyncio.gather(*self._close_tasks)
+
     async def kill_object(self, object_id: str) -> _ObjectKillResult:
         """
         输入 object_id 显式回收对象，并尝试执行对象的 close()。

@@ -105,8 +105,11 @@ async def submit_from_parent(agent, object_id, method_name="title", arguments=No
 
 
 def worker_host(agent, callback):
+    async def run_blocking(function, *args):
+        return await asyncio.get_running_loop().run_in_executor(runtime_module.AGENT_EXECUTOR, function, *args)
+
     host = SimpleNamespace(
-        manager=agent._task_queue, callback=callback,
+        manager=agent._task_queue, callback=callback, run_blocking=run_blocking,
         pause_event=asyncio.Event(), task_mapping={}, workers=[],
     )
     host.pause_event.set()

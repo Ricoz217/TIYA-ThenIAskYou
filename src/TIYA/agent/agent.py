@@ -35,6 +35,8 @@ from TIYA.agent.agent_runtime import AgentWorkerManager, should_retry_task, task
 from TIYA.agent.agent_context_compression import CompressContextData, compress as compress_agent_context
 from TIYA.agent.agent_context_pin import PinContent, PinPolicy, collect_pin_content
 from TIYA.agent.agent_store import AgentSnapshot, AgentStore
+from TIYA.agent.agent_run_queue import AgentRunQueue
+from TIYA.agent.agent_tree import AgentTree
 from TIYA.agent.agent_skill import ObjectToolsMethods, SkillManager
 from TIYA.agent.agent_object_tool import (
     _ObjectExecuteResult, ObjectReturnContract, ObjectToolError, ObjectToolAttributeError,
@@ -86,8 +88,6 @@ class _ToolEvent(TypedDict):
 
 class BaseAgent:
     """Agent基类，不实现任何业务逻辑"""
-    pin_policy: PinPolicy | None = None
-    _acm: AgentACM | None = None
     _TOOL_EVENT_LIMIT = 512
     _TOOL_EVENT_BYTES = 16 * 1024
     _TOOL_EVENT_BATCH_BYTES = 24 * 1024
@@ -97,6 +97,7 @@ class BaseAgent:
             self,
             host_id: str,  # 群号或者QQ号
             data_path: Path,
+            *,
             llm_preset: str = "",
             agent_name: str = "",
             agent_level: str = "UNDEFINED",
@@ -105,6 +106,8 @@ class BaseAgent:
             control_timeout: float = -1,
             logger: BlockHandle | Logger = None,
             terminal_mode: TerminalMode = "disable",
+            agent_target: str = "",
+            _parent: BaseAgent | None = None,
     ):
         if logger is None:
             logger = _log
@@ -117,8 +120,20 @@ class BaseAgent:
         self.display_uid = host_id
         self.name = agent_name
         self.level = agent_level
+        self._target = agent_target
+        self._root_data_path = data_path.resolve()
         self._data_path = data_path
-        self._data_path.mkdir(parents=True, exist_ok=True)
+        if _parent is not None:
+            child_root = self._root_data_path / "sub_agent"
+            if child_root.resolve() != child_root:
+                raise ValueError(f"子 Agent 数据目录越界: {child_root}")
+
+            self._data_path = child_root / self.id
+            self._data_path.mkdir(parents=True)
+
+        else:
+            self._data_path.mkdir(parents=True, exist_ok=True)
+
         self.control_timeout = control_timeout
 
         # 内置prompt
@@ -129,15 +144,16 @@ class BaseAgent:
         self._terminal_mode = terminal_mode
 
         # 数据结构
+        self.multi_agent = AgentTree(self, _parent)
         self._history = AgentHistoryManager()
         self._store = AgentStore(self._data_path)
-        self._goals = AgentGoalManager(self._store, self._history)
         self._task_queue = AgentTaskQueue()
         self._schedule_tasks = AgentScheTaskManage()
         self._context = AgentContext()
+        self._acm: AgentACM | None = None
         self._scheduler = AsyncSchedulerManager(self.id, self._schedule_tasks, self._store)
         self._skills = SkillManager(
-            self._data_path,
+            self._root_data_path,
             self.level,
             self.register_function,
             self.uninstall_tools_source,
@@ -158,6 +174,7 @@ class BaseAgent:
         self.tools: dict[str, Callable[..., Awaitable | Any]] = {}  # 要注入LLM的TOOL INPUT
 
         # 配置
+        self.pin_policy: PinPolicy | None = None
         self.functions_default_setting: dict[str, _ToolConfig] = {
             "create_task": {"wait": True, "callback": "EXCEPTION"},
             "create_schedule_task": {"wait": True, "callback": "EXCEPTION"},
@@ -171,14 +188,21 @@ class BaseAgent:
             "load_external_tool": {"wait": True, "callback": "CALL"},
         }
 
-
         # 请求和任务循环
         self.control = Chat(logger=logger)  # 主控LLM
+        self._run_queue: AgentRunQueue | None = None
         self.task_runner = AgentWorkerManager(self._task_queue, self.callback)
+        self._task_offload: Callable[..., Awaitable] | None = None
+        if _parent is not None:
+            self._task_offload = self.task_runner.run_blocking
+
+        self._goals = AgentGoalManager(self._store, self._history, offload=self._task_offload)
 
         # 状态位和工具
         self.control_retry_limit: int = SETTING_CFG.Agent.AgentControlRetryLimit  # 默认3
         self._initiated = False
+        self._initial_prompt_pending = _parent is not None
+        self._closed = False
         self._suspending = False
         self._react_times = 0
         self._retry_times = 0  # 如果失败过多自动回滚，防止卡死
@@ -415,7 +439,9 @@ class BaseAgent:
     async def _initiate_agent(
             self,
             system_prompt: AgentPrompt = None,
-            initiate_prompt : AgentPrompt = None
+            initiate_prompt : AgentPrompt = None,
+            *,
+            send_initial: bool = True,
     ):
         if system_prompt is None:
             system_prompt = await self._parse_system_prompt()
@@ -437,6 +463,7 @@ class BaseAgent:
         self._skills.initiate()
         self._load_basic_ops()
         self._load_goal_skill()
+        self._load_multi_agent_skill()
         await self._load_acm_skill()
         self._load_refold_skill()
         # self._load_websearch()
@@ -452,7 +479,8 @@ class BaseAgent:
         if self._check_initiate():
             self._initiated = True
 
-        await self._send_initiate_post()
+        if send_initial:
+            await self._send_initiate_post()
 
     def _load_internal_tools(self):
         (
@@ -534,21 +562,59 @@ class BaseAgent:
     ):
         await self._initiate_agent(system_prompt, initiate_prompt)
 
+    @property
+    def target(self) -> str:
+        return self._target
+
+    async def create_sub_agent(
+            self,
+            agent_target: str,
+            *,
+            agent_level: str = "sub_agent",
+            goals: list[str] | None = None,
+            first_prompt: str | TextPrompt | Prompts | None = None,
+    ) -> BaseAgent:
+        """Start a direct child and optionally put its first request in the queue."""
+        return await self.multi_agent.create_sub_agent(
+            agent_target, agent_level=agent_level, goals=goals, first_prompt=first_prompt,
+        )
+
     async def shutdown(self):
+        if self.multi_agent.parent is not None:
+            raise PermissionError("子 Agent 必须由其直属父节点关闭")
+
+        await self._shutdown()
+
+    async def _shutdown(self, *, persist: bool = True) -> None:
+        if self._closed:
+            return
+
         self._initiated = False
+        self.suspend_event.set()
         if self._tool_event_task is not None:
             self._tool_event_task.cancel()
             await asyncio.gather(self._tool_event_task, return_exceptions=True)
 
         self._tool_events.clear()
-        # 保存仍在执行的任务，重启后由队列按既有规则恢复。
-        await self.save_agent_async(save_context_history=True)
-        await self.control.close()
-        await self._scheduler.shutdown()
-        await self.task_runner.shutdown()
-        await self._basic_ops.close()
+        if self._run_queue is not None:
+            await self._run_queue.close()
 
-        _AGENTS.pop(self.id, None)
+        try:
+            await self.multi_agent.close_children()
+
+        finally:
+            if persist:
+                # 保存仍在执行的任务，重启后由队列按既有规则恢复。
+                await self.save_agent_async(save_context_history=True)
+
+            await self.control.close()
+            await self._scheduler.shutdown(save=persist)
+            await self.task_runner.shutdown(drain=not persist)
+            await self._skills.OBJECT_TOOL.close()
+            await self._basic_ops.close()
+            _AGENTS.pop(self.id, None)
+
+        self._closed = True
 
     def modify_agent(self, *, name: str = "", llm_preset: str = ""):
         if not (name or llm_preset):
@@ -704,13 +770,34 @@ class BaseAgent:
             self.register_function(function, source=source / "tools", source_name=skill.name, display_name=name)
             skill.tools[name] = function
 
+    def _load_multi_agent_skill(self) -> None:
+        source = BASE_SKILL_DIR / "multi_agent"
+        skill = self._skills.skills.get(source.name)
+        if skill is None or skill.root != source:
+            return
+
+        config = self._skills._read_skill_tools_config(source / "tools.json")
+        manager = self.multi_agent
+        functions = (
+            manager.list_agent_neighbours,
+            manager.send_agent_message,
+            manager.get_agent_status,
+            manager.close_sub_agent,
+        )
+        tools = self._skills._addition_tools_filter(
+            config.whitelist, config.blacklist, {function.__name__: function for function in functions},
+        )
+        for name, function in tools.allowed_tools.items():
+            self.register_function(function, source=source, source_name=skill.name, display_name=name)
+            skill.tools[name] = function
+
     async def _load_acm_skill(self) -> None:
         source = BASE_SKILL_DIR / "acm"
         skill = self._skills.skills.get(source.name)
         if skill is None or skill.root != source:
             return
 
-        acm = AgentACM(self._data_path)
+        acm = AgentACM(self._data_path, offload=self._task_offload)
         try:
             await acm.load()
 
@@ -1085,6 +1172,9 @@ class BaseAgent:
         prefix_text = f"# 系统信息\n\n当前时间: {timestamp2text(time.time())}"
         active_goal = await self._goals.list_active_goals()
         active_object = self._skills.OBJECT_TOOL.active_object_list()
+        if self.target:
+            prefix_text += f"\n\n## Agent 最终目标\n\n{self.target}\n"
+
         if active_goal:
             prefix_text += f"\n\n## 当前活跃目标\n\n{json.dumps(active_goal, indent=2, ensure_ascii=False)}\n"
 
@@ -1102,17 +1192,48 @@ class BaseAgent:
         outcome = getattr(client, "last_outcome", None)
         return getattr(outcome, "retry_allowed", True) is not False
 
-    async def run(self, prompts: Prompts | TextPrompt, from_user=True) -> Prompts | None:
-        """Agent主请求入口，返回主控返回的原始内容，但已自带处理逻辑"""
+    def _get_run_queue(self) -> AgentRunQueue:
+        if self._run_queue is None:
+            self._run_queue = AgentRunQueue(
+                self._run_once, lambda: self.suspending or self._initial_prompt_pending,
+            )
+
+        return self._run_queue
+
+    def _post_run(self, prompts: Prompts | TextPrompt, *, from_user: bool, merge: bool) -> bool:
+        if not self._initiated:
+            return False
+
+        result = self._get_run_queue().submit(prompts, from_user, merge)
+
+        def observe_result(future: asyncio.Future[Prompts | None]) -> None:
+            if not future.cancelled() and (error := future.exception()) is not None:
+                self._logger.error(f"{self._log_prefix()} 后台请求失败: {error}")
+
+        result.add_done_callback(observe_result)
+        return True
+
+    async def run(
+            self,
+            prompts: Prompts | TextPrompt,
+            from_user: bool = True,
+            *,
+            merge: bool = False,
+    ) -> Prompts | None:
+        """Queue one control request and await its result or the shared batch result."""
         if not self._initiated:
             return None
 
+        return await self._get_run_queue().submit(prompts, from_user, merge)
+
+    async def _run_once(
+            self,
+            prompts: Prompts | TextPrompt,
+            from_user: bool,
+            batched: bool,
+    ) -> Prompts | None:
         if not self.control.context.system:
             await self.edit_system_prompt()
-
-        if self._suspending:
-            if not from_user:
-                await self.suspend_event.wait()
 
         await self.event.wait()
         self.event.clear()
@@ -1124,6 +1245,9 @@ class BaseAgent:
                 self._suspending = False
                 self.suspend_event.set()
                 self._react_times = 0
+
+            if from_user and self._initial_prompt_pending:
+                prompts = await self._inject_initiate_prompt() + prompts
 
             if self._react_times >= react_noted:
                 note = "\n\n> 已达到REACT上限， 立即挂起任务、停止TOOL CALL并等待用户后续指令"
@@ -1162,8 +1286,12 @@ class BaseAgent:
                 self.event.set()
                 return None
 
+        except asyncio.CancelledError:
+            self.event.set()
+            raise
+
         except Exception as E:
-            self._logger.error(f"{self._log_prefix()} 回滚上下文失败: {E}")
+            self._logger.error(f"{self._log_prefix()} 准备主控请求失败: {E}")
             self._logger.debug(traceback.format_exc())
             self.event.set()
             return None
@@ -1171,6 +1299,7 @@ class BaseAgent:
         try:
             retry = 0
             response = None
+            ordered_batch = None
             while response is None and retry <= self.control_retry_limit and not self._suspending:
                 retry += 1
                 try:
@@ -1188,7 +1317,24 @@ class BaseAgent:
                         break
 
                 except ContextOverflowError:
-                    prompts = await self.compress_context(prompts)
+                    if batched and type(self).compress_context is BaseAgent.compress_context:
+                        if ordered_batch is None:
+                            ordered_batch = prompts
+
+                        prompts = await self.compress_context(ordered_batch, preserve_input_order=True)
+
+                    elif batched:
+                        # Older compression hooks accept only a single new user input.
+                        if ordered_batch is None:
+                            ordered_batch = Prompts([item for item in prompts if not isinstance(item, ToolResponse)])
+                            tools = Prompts([item for item in prompts if isinstance(item, ToolResponse)])
+                        else:
+                            tools = Prompts()
+
+                        prompts = await self.compress_context(tools) + ordered_batch
+
+                    else:
+                        prompts = await self.compress_context(prompts)
 
                 except Exception as E:
                     self._logger.error(f"{self._log_prefix()} 主控请求错误: {E}")
@@ -1209,6 +1355,7 @@ class BaseAgent:
 
             self._last_call_ids.clear()  # 只有成功才清除call_id
             if from_user:
+                self._initial_prompt_pending = False
                 self._history.user_ask(request_prompts.to_dict())
 
             else:
@@ -1515,6 +1662,9 @@ class BaseAgent:
         asyncio.create_task(self.callback(run=True, call_from=task.id))
 
     async def _merge_callback(self, result: dict):
+        if not self._initiated:
+            return
+
         async with self._cb_merge_lock:
             if self._merge_calls:
                 self._merge_calls.append(result)
@@ -1524,6 +1674,9 @@ class BaseAgent:
 
         await self.suspend_event.wait()  # 等待手动挂起
         await self.event.wait()
+        if not self._initiated:
+            return
+
         await asyncio.sleep(0.5)  # 等待一次0.5s，抛出控制权，让排队的用户信息可以发送
         await self.event.wait()
         async with self._cb_merge_lock:
@@ -1682,10 +1835,9 @@ class BaseAgent:
                     else:
                         ctx = contextvars.copy_context()
                         warp_function = partial(function, **task.input_params)
-                        loop = asyncio.get_running_loop()
-                        # noinspection PyTypeChecker
-                        result = await asyncio.wait_for(loop.run_in_executor(AGENT_EXECUTOR, ctx.run, warp_function),
-                                                        timeout=timeout)
+                        result = await asyncio.wait_for(
+                            self.task_runner.run_blocking(ctx.run, warp_function), timeout=timeout,
+                        )
 
                 except asyncio.TimeoutError as E:
                     task.set_timeout()
@@ -1876,6 +2028,7 @@ class BaseAgent:
             call_ids: Mapping[str, str] | None = None,
             *,
             event_data: CompressContextData,
+            preserve_input_order: bool = False,
     ) -> tuple[Context, Prompts]:
         tool_names = {
             call_name: f"{source_name}/{tool_name}"
@@ -1892,6 +2045,7 @@ class BaseAgent:
             new_prompt=new_prompt,
             detach_notice=detach_notice,
             call_ids=call_ids,
+            preserve_input_order=preserve_input_order,
             build_pin=partial(self._get_compress_context_pinned, tool_names=tool_names),
             acm=self._acm.snapshot() if self._acm is not None else "",
             tool_names=tool_names,
@@ -1899,7 +2053,12 @@ class BaseAgent:
             attempts=self.control_retry_limit,
         )
 
-    async def compress_context(self, new_prompt: Prompts | None = None) -> Prompts:
+    async def compress_context(
+            self,
+            new_prompt: Prompts | None = None,
+            *,
+            preserve_input_order: bool = False,
+    ) -> Prompts:
         """准备并提交新窗口，返回待重试的首批输入。"""
         history = tuple(self._history.history)
         reason = "BaseAgent 自动压缩 Context"
@@ -1907,7 +2066,8 @@ class BaseAgent:
         notice = self._detach_tool_calls_for_context_reset(reason, preview=True)
         event_data: CompressContextData = {}
         new_context, first_prompt = await self._prepare_context_compression(
-            history, new_prompt, notice, call_ids, event_data=event_data,
+            history, new_prompt, notice, call_ids,
+            event_data=event_data, preserve_input_order=preserve_input_order,
         )
 
         await self._save_checkpoint_async()

@@ -157,6 +157,7 @@ def test_bundled_acm_declares_all_tools(tmp_path):
     agent = BaseAgent.__new__(BaseAgent)
     agent._data_path = tmp_path
     agent._skills = skills
+    agent._task_offload = None
     agent._functions = {}
     agent._functions_source_mapping = {}
     agent._functions_name_mapping = {}

@@ -58,7 +58,7 @@ class TestAgentToolProtocolFallback(unittest.TestCase):
         self.assertIn("_detach_tool_calls_for_context_reset", group_source)
 
     def test_run_rolls_back_before_collecting_tool_responses(self):
-        run_source = inspect.getsource(BaseAgent.run)
+        run_source = inspect.getsource(BaseAgent._run_once)
         self.assertLess(
             run_source.index("back2last_round"),
             run_source.index("get_tool_call_result"),

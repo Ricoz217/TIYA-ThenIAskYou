@@ -18,6 +18,8 @@ def test_agent_does_not_retry_a_terminal_communication_result(monkeypatch):
     async def run():
         agent = module.BaseAgent.__new__(module.BaseAgent)
         agent._initiated = True
+        agent._initial_prompt_pending = False
+        agent._run_queue = None
         agent._suspending = False
         agent._react_times = 0
         agent._retry_times = 0

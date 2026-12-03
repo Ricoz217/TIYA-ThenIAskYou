@@ -81,10 +81,9 @@ class Worker:
                     else:
                         ctx = contextvars.copy_context()
                         warp_function = partial(function, **task.input_params)
-                        loop = asyncio.get_running_loop()
-                        # noinspection PyTypeChecker
-                        result = await asyncio.wait_for(loop.run_in_executor(AGENT_EXECUTOR, ctx.run, warp_function),
-                                                        timeout=timeout)
+                        result = await asyncio.wait_for(
+                            self._host.run_blocking(ctx.run, warp_function), timeout=timeout,
+                        )
 
                 except asyncio.TimeoutError as E:
                     if should_retry_task(task, E):
@@ -166,6 +165,8 @@ class Worker:
 
 
 class AgentWorkerManager:
+    _closed = False
+
     def __init__(self, manager: AgentTaskQueue, callback: Callable, max_worker: int = None):
         if max_worker is None:
             max_worker = SETTING_CFG.Agent.MaxWorker  # 默认4
@@ -176,7 +177,8 @@ class AgentWorkerManager:
         self.task_mapping: dict[str, Worker] = {}
         self.pause_event = asyncio.Event()
         self.workers: list[Worker] = []
-        asyncio.create_task(self.initiate())
+        self._executor_futures: set[asyncio.Future] = set()
+        self._init_task = asyncio.create_task(self.initiate())
 
     async def initiate(self):
         await self.adjust_worker()
@@ -191,11 +193,43 @@ class AgentWorkerManager:
     def resume(self):
         self.pause_event.set()
 
-    async def shutdown(self, wait=False):
-        for worker in self.workers[:]:
+    async def run_blocking(self, function: Callable, *args):
+        """Track executor work until the synchronous callable actually returns."""
+        if self._closed:
+            raise RuntimeError("Agent Worker 已关闭")
+
+        work = AGENT_EXECUTOR.submit(function, *args)
+        future = asyncio.wrap_future(work)
+        self._executor_futures.add(future)
+        future.add_done_callback(self._finish_executor_work)
+        try:
+            return await asyncio.shield(future)
+
+        except asyncio.CancelledError:
+            # Cancel queued work. A callable already running stays tracked until it returns.
+            work.cancel()
+            raise
+
+    def _finish_executor_work(self, future: asyncio.Future) -> None:
+        self._executor_futures.discard(future)
+        if not future.cancelled():
+            future.exception()
+
+    async def shutdown(self, wait=False, *, drain=False):
+        self._closed = True
+        await self._init_task
+        workers = self.workers[:]
+        for worker in workers:
             await worker.kill(wait)
 
+        await asyncio.gather(*(worker.running_loop for worker in workers), return_exceptions=True)
+        if drain:
+            await asyncio.gather(*self._executor_futures, return_exceptions=True)
+
     async def adjust_worker(self, max_worker: int = None):
+        if self._closed:
+            return
+
         if max_worker:
             self.max_worker = max_worker
 

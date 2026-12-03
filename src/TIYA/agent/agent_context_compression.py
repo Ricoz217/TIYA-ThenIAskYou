@@ -101,6 +101,7 @@ async def compress(
         new_prompt: Prompts | None = None,
         detach_notice: str = "",
         call_ids: Mapping[str, str] | None = None,
+        preserve_input_order: bool = False,
         build_pin: PinBuilder | None = None,
         pin: str = "",
         pin_policy: PinPolicy | None = None,
@@ -166,7 +167,7 @@ async def compress(
     context.append(source.tools)
     first_prompt, first_prompt_id, input_records = _assemble_first_prompt(
         pin_content, active, closed, summary, acm, new_prompt, call_ids or {},
-        fixed_note=pin, detach_notice=detach_notice,
+        fixed_note=pin, detach_notice=detach_notice, preserve_input_order=preserve_input_order,
     )
     if event_data is not None:
         event_data.update(
@@ -191,6 +192,7 @@ def _assemble_first_prompt(
         call_ids: Mapping[str, str],
         *,
         fixed_note: str = "",
+        preserve_input_order: bool = False,
         detach_notice: str = "",
 ) -> tuple[Prompts, str, list[dict]]:
     """渲染首条消息，同时返回消息 ID 和供历史事件保存的原始输入。"""
@@ -235,7 +237,11 @@ def _assemble_first_prompt(
         if not prompt.text:
             continue
 
-        input_texts.append(prompt.text)
+        if preserve_input_order:
+            rest.append(prompt)
+        else:
+            input_texts.append(prompt.text)
+
         record = prompt.to_dict()
         record.pop("native", None)
         input_records.append(record)
